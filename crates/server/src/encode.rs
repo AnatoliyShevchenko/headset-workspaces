@@ -2,8 +2,9 @@
 //!
 //! `VaapiEncoder`: capture DMA-BUF (BGRx, possibly tiled/DCC) →
 //! `hwmap` into VAAPI → `scale_vaapi` to NV12 on the GPU → `hevc_vaapi`.
-//! No CPU copies. Low-latency settings: no B-frames, VBR by default (CBR pads
-//! static frames up to the full per-frame budget), one-frame VBV, `async_depth=1`, endless GOP with IDR only on demand
+//! No CPU copies. Low-latency settings: no B-frames, QVBR (quality-defined,
+//! capped by the peak bitrate; Mesa's CBR and VBR both fill the target
+//! bitrate even on a static screen), one-frame VBV, `async_depth=1`, endless GOP with IDR only on demand
 //! (ffmpeg's VAAPI encoders don't expose intra refresh; see TZ §4.7).
 
 use std::ffi::{CStr, CString, c_int, c_void};
@@ -24,6 +25,10 @@ pub struct EncoderConfig {
     /// Peak bitrate; for VBR/QVBR the average is lower on static content.
     pub bitrate_kbps: u32,
     pub rate_control: RateControl,
+    /// Average target for VBR/QVBR (defaults to the peak).
+    pub target_kbps: Option<u32>,
+    /// QVBR quality (1 = best … 51); `None` = driver default.
+    pub quality: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -236,8 +241,11 @@ impl VaapiEncoder {
             e.gop_size = c_int::MAX; // IDR only on demand
             e.max_b_frames = 0;
             let bps = self.cfg.bitrate_kbps as i64 * 1000;
-            e.bit_rate = bps;
+            e.bit_rate = self.cfg.target_kbps.map_or(bps, |t| t as i64 * 1000);
             e.rc_max_rate = bps;
+            if let Some(q) = self.cfg.quality {
+                e.global_quality = q as c_int;
+            }
             e.rc_buffer_size = (bps / self.cfg.fps as i64) as c_int; // ~1 frame VBV
             e.flags |= ff::AV_CODEC_FLAG_LOW_DELAY as c_int;
 

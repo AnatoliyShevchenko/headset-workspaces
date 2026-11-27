@@ -25,7 +25,7 @@ fn main() -> Result<()> {
             eprintln!(
                 "usage:\n  headset-workspaces-server probe\n  \
                  headset-workspaces-server capture <output> [--frames N] [--shm] [--dump FILE.ppm]\n  \
-                 headset-workspaces-server encode <output> [--frames N] [--fps N] [--bitrate KBPS] [--rc cbr|vbr|qvbr] [--out FILE.hevc]\n  \
+                 headset-workspaces-server encode <output> [--frames N] [--fps N] [--bitrate KBPS] [--rc cbr|vbr|qvbr] [--quality Q] [--out FILE.hevc] [--dump LAST.ppm]\n  \
                  headset-workspaces-server view [--mode WxH@FPS] [--bitrate KBPS]   (HEVC to stdout; pipe into ffplay)"
             );
             std::process::exit(2);
@@ -43,13 +43,20 @@ fn encode_cmd(args: Vec<String>) -> Result<()> {
     let mut it = args.into_iter();
     let output = it.next().context("missing <output>")?;
     let (mut frames, mut fps, mut kbps, mut out_path) = (120u32, 60u32, 20_000u32, None);
-    let mut rc = encode::RateControl::Vbr;
+    let mut rc = encode::RateControl::Qvbr;
+    let (mut quality, mut dump) = (Some(DEFAULT_QVBR_QUALITY), None);
     while let Some(a) = it.next() {
         match a.as_str() {
             "--frames" => frames = it.next().context("--frames N")?.parse()?,
             "--fps" => fps = it.next().context("--fps N")?.parse()?,
             "--bitrate" => kbps = it.next().context("--bitrate KBPS")?.parse()?,
             "--rc" => rc = encode::RateControl::parse(&it.next().context("--rc cbr|vbr|qvbr")?)?,
+            "--quality" => quality = Some(it.next().context("--quality 1-51")?.parse()?),
+            "--dump" => {
+                dump = Some(std::path::PathBuf::from(
+                    it.next().context("--dump FILE.ppm")?,
+                ))
+            }
             "--out" => out_path = Some(std::path::PathBuf::from(it.next().context("--out FILE")?)),
             other => anyhow::bail!("unknown argument {other}"),
         }
@@ -68,6 +75,8 @@ fn encode_cmd(args: Vec<String>) -> Result<()> {
             fps,
             bitrate_kbps: kbps,
             rate_control: rc,
+            target_kbps: None,
+            quality,
         },
     )?;
     println!(
@@ -103,6 +112,10 @@ fn encode_cmd(args: Vec<String>) -> Result<()> {
                 f.write_all(&p.data)?;
             }
         }
+    }
+    if let Some(path) = &dump {
+        cap.dump_ppm(path)?; // source of the last encoded frame, for PSNR
+        println!("dumped last source frame to {}", path.display());
     }
     let tail = enc.finish()?;
     for p in &tail {
@@ -273,6 +286,9 @@ fn parse_mode(s: &str) -> Result<backend::Mode> {
     })
 }
 
+/// QVBR quality picked in M0 (TZ §4.7): text stays sharp, static screen ≈ 0.
+const DEFAULT_QVBR_QUALITY: u32 = 25;
+
 /// HEVC access unit delimiter NAL (type 35, pic_type 2 = any slice type).
 const HEVC_AUD: &[u8] = &[0, 0, 0, 1, 0x46, 0x01, 0x50];
 
@@ -292,10 +308,21 @@ fn view_cmd(args: Vec<String>) -> Result<()> {
 
     let mut it = args.into_iter();
     let (mut mode, mut kbps) = (parse_mode("1920x1080@60")?, 20_000u32);
+    let (mut rc, mut target, mut quality) = (RateControl::Qvbr, None, Some(DEFAULT_QVBR_QUALITY));
+    let (mut seconds, mut periodic_idr) = (None, true);
     while let Some(a) = it.next() {
         match a.as_str() {
             "--mode" => mode = parse_mode(&it.next().context("--mode WxH@FPS")?)?,
             "--bitrate" => kbps = it.next().context("--bitrate KBPS")?.parse()?,
+            "--rc" => rc = RateControl::parse(&it.next().context("--rc cbr|vbr|qvbr")?)?,
+            "--target" => target = Some(it.next().context("--target KBPS")?.parse()?),
+            "--quality" => quality = Some(it.next().context("--quality 1-51")?.parse()?),
+            "--seconds" => {
+                seconds = Some(Duration::from_secs_f64(
+                    it.next().context("--seconds N")?.parse()?,
+                ))
+            }
+            "--no-idr" => periodic_idr = false,
             other => anyhow::bail!("unknown argument {other}"),
         }
     }
@@ -360,19 +387,24 @@ fn view_cmd(args: Vec<String>) -> Result<()> {
                 height: h,
                 fps,
                 bitrate_kbps: kbps,
-                rate_control: RateControl::Vbr,
+                rate_control: rc,
+                target_kbps: target,
+                quality,
             },
         )?;
-        eprintln!("streaming {w}x{h} HEVC VBR {kbps} kbps; close ffplay or Ctrl-C to stop");
+        eprintln!(
+            "streaming {w}x{h} HEVC {rc:?} peak {kbps} kbps target {target:?} quality {quality:?}; close the player or Ctrl-C to stop"
+        );
 
         let mut out = std::io::stdout().lock();
         let (mut intervals, mut enc_ms, mut bytes, mut frames) =
             (Vec::new(), Vec::new(), 0usize, 0u32);
+        let (mut p_sizes, mut key_sizes) = (Vec::new(), Vec::new());
         let mut last = None;
         // Debug viewer only: periodic IDR so ffplay can (re)join at any time.
         let mut last_idr: Option<Instant> = None;
         let start = Instant::now();
-        while !stop.load(Ordering::SeqCst) {
+        while !stop.load(Ordering::SeqCst) && seconds.is_none_or(|d| start.elapsed() < d) {
             let f = match cap.capture() {
                 Ok(f) => f,
                 Err(_) if stop.load(Ordering::SeqCst) => break, // output removed on purpose
@@ -381,7 +413,8 @@ fn view_cmd(args: Vec<String>) -> Result<()> {
             if let Some(prev) = last.replace(f.ready) {
                 intervals.push((f.ready - prev).as_secs_f64() * 1e3);
             }
-            let force_idr = last_idr.is_none_or(|t| t.elapsed() >= Duration::from_secs(2));
+            let force_idr =
+                last_idr.is_none_or(|t| periodic_idr && t.elapsed() >= Duration::from_secs(2));
             let t0 = Instant::now();
             let packets = enc.encode(
                 &cap.dmabuf().context("no dmabuf")?,
@@ -393,6 +426,9 @@ fn view_cmd(args: Vec<String>) -> Result<()> {
             for p in packets {
                 if p.key {
                     last_idr = Some(Instant::now());
+                    key_sizes.push(p.data.len() as f64 / 1024.0);
+                } else {
+                    p_sizes.push(p.data.len() as f64 / 1024.0);
                 }
                 bytes += p.data.len();
                 // A raw Annex B parser only knows a frame ended when the next
@@ -416,6 +452,16 @@ fn view_cmd(args: Vec<String>) -> Result<()> {
         );
         eprintln!("frame interval ms: {}", summary(&mut intervals));
         eprintln!("encode call ms: {}", summary(&mut enc_ms));
+        let half = p_sizes.len() / 2;
+        let steady_kib: f64 = p_sizes[half..].iter().sum();
+        let steady_secs = secs / 2.0;
+        eprintln!(
+            "steady (2nd half): {:.2} Mbit/s, P-frame KiB: {}",
+            steady_kib * 1024.0 * 8.0 / steady_secs / 1e6,
+            summary(&mut p_sizes[half..].to_vec())
+        );
+        eprintln!("P-frame KiB (all): {}", summary(&mut p_sizes));
+        eprintln!("key-frame KiB: {}", summary(&mut key_sizes));
         Ok(())
     })();
     stop.store(true, Ordering::SeqCst);
