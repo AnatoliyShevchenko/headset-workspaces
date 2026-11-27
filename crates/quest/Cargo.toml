@@ -1,0 +1,11 @@
+[package]
+name = "headset-workspaces-quest"
+description = "headset-workspaces client for Meta Quest 3 (OpenXR, NativeActivity)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]

@@ -1,0 +1,11 @@
+[package]
+name = "headset-workspaces-protocol"
+description = "Wire protocol shared by the headset-workspaces server and clients"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+postcard.workspace = true
+thiserror.workspace = true

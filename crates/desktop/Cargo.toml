@@ -1,0 +1,9 @@
+[package]
+name = "headset-workspaces-desktop"
+description = "Debug desktop client for headset-workspaces"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+headset-workspaces-protocol.workspace = true

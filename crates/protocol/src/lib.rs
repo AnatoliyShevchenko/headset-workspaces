@@ -1,0 +1,220 @@
+//! Wire protocol of headset-workspaces (TZ §5).
+//!
+//! Messages are split by channel: [`Control`] goes over the reliable ordered
+//! stream, [`Media`] over unreliable datagrams. Both are serialized with
+//! `postcard`.
+
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+
+/// Bumped on every incompatible change; checked in the handshake.
+pub const PROTOCOL_VERSION: u32 = 1;
+
+/// Server-side identifier of a VR monitor slot (`VR-1` … `VR-N`, TZ §4.2.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct MonitorId(pub u8);
+
+/// Microseconds on the server's monotonic clock.
+pub type Timestamp = u64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Codec {
+    H264,
+    Hevc,
+    Av1,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Capabilities {
+    pub decoders: Vec<Codec>,
+    pub max_monitors: u8,
+    pub audio: bool,
+    pub mic: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MonitorInfo {
+    pub id: MonitorId,
+    /// Human-readable slot name, e.g. `VR-1`.
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    /// Refresh rate in millihertz (60 Hz = 60_000).
+    pub refresh_mhz: u32,
+    /// Position in the Hyprland layout, logical pixels.
+    pub x: i32,
+    pub y: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamConfig {
+    pub monitor_id: MonitorId,
+    pub codec: Codec,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub bitrate_kbps: u32,
+}
+
+/// Reliable, ordered channel (both directions).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Control {
+    Hello {
+        protocol_version: u32,
+        capabilities: Capabilities,
+    },
+    Welcome {
+        protocol_version: u32,
+        server_time: Timestamp,
+    },
+    /// Sent instead of `Welcome` when the handshake fails.
+    Reject {
+        reason: String,
+    },
+
+    Ping {
+        seq: u32,
+        client_time: Timestamp,
+    },
+    Pong {
+        seq: u32,
+        client_time: Timestamp,
+        server_time: Timestamp,
+    },
+
+    Layout {
+        monitors: Vec<MonitorInfo>,
+    },
+    AddMonitor {
+        width: u32,
+        height: u32,
+        refresh_mhz: u32,
+    },
+    RemoveMonitor {
+        id: MonitorId,
+    },
+    StreamConfig(StreamConfig),
+
+    /// Ask the encoder for an intra-refresh wave (not a full keyframe).
+    RecoveryRequest {
+        monitor_id: MonitorId,
+    },
+    /// Monitor the user is looking at; others may drop fps.
+    FocusHint {
+        monitor_id: Option<MonitorId>,
+    },
+    /// Client app lost or regained XR focus (TZ §7.5).
+    ClientFocus {
+        focused: bool,
+    },
+
+    CursorShape {
+        id: u32,
+        width: u32,
+        height: u32,
+        hotspot_x: u32,
+        hotspot_y: u32,
+        rgba: Vec<u8>,
+    },
+}
+
+/// Unreliable datagrams.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Media {
+    Video(VideoPacket),
+    CursorPos {
+        monitor_id: MonitorId,
+        x: i32,
+        y: i32,
+        shape_id: u32,
+        timestamp: Timestamp,
+    },
+    Audio {
+        seq: u32,
+        timestamp: Timestamp,
+        opus: Vec<u8>,
+    },
+    Mic {
+        seq: u32,
+        timestamp: Timestamp,
+        opus: Vec<u8>,
+    },
+    Stats(Stats),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VideoPacket {
+    pub monitor_id: MonitorId,
+    pub frame_id: u32,
+    pub packet_idx: u16,
+    /// Data packets in the frame (FEC packets not included).
+    pub data_count: u16,
+    /// FEC parity packets in the frame.
+    pub fec_count: u16,
+    pub timestamp: Timestamp,
+    pub payload: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stats {
+    /// Packet loss in parts per million over the report window.
+    pub loss_ppm: u32,
+    pub rtt_us: u32,
+    /// Change of one-way delay over the window, µs (positive = queue growing).
+    pub delay_trend_us: i32,
+    pub decode_time_us: u32,
+    pub queue_depth: u16,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("serialization: {0}")]
+    Postcard(#[from] postcard::Error),
+}
+
+pub fn encode<T: Serialize>(msg: &T) -> Result<Vec<u8>, Error> {
+    Ok(postcard::to_allocvec(msg)?)
+}
+
+pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, Error> {
+    Ok(postcard::from_bytes(bytes)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn control_roundtrip() {
+        let msg = Control::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            capabilities: Capabilities {
+                decoders: vec![Codec::Hevc, Codec::H264],
+                max_monitors: 3,
+                audio: false,
+                mic: false,
+            },
+        };
+        assert_eq!(decode::<Control>(&encode(&msg).unwrap()).unwrap(), msg);
+    }
+
+    #[test]
+    fn video_packet_overhead_is_small() {
+        let payload = vec![0u8; 1200];
+        let msg = Media::Video(VideoPacket {
+            monitor_id: MonitorId(0),
+            frame_id: 123_456,
+            packet_idx: 7,
+            data_count: 40,
+            fec_count: 4,
+            timestamp: 1_700_000_000_000,
+            payload: payload.clone(),
+        });
+        let bytes = encode(&msg).unwrap();
+        assert!(
+            bytes.len() - payload.len() < 24,
+            "header is {} bytes",
+            bytes.len() - payload.len()
+        );
+        assert_eq!(decode::<Media>(&bytes).unwrap(), msg);
+    }
+}
