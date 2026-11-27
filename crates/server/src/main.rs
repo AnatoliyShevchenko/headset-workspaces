@@ -70,17 +70,22 @@ fn capture_cmd(args: Vec<String>) -> Result<()> {
         if let Some(p) = f.presented {
             lags.push(f.ready.saturating_sub(p).as_secs_f64() * 1e3);
         }
-        if i < 3 || i + 1 == frames {
+        if frames <= 10 || i < 3 || i + 1 == frames {
             let area: i64 = f
                 .damage
                 .iter()
                 .map(|r| r.width as i64 * r.height as i64)
                 .sum();
-            let total = c_area(&cap);
+            let rects: Vec<_> = f
+                .damage
+                .iter()
+                .take(4)
+                .map(|r| (r.x, r.y, r.width, r.height))
+                .collect();
             println!(
-                "frame {i}: damage {} rects, {:.1}% of screen",
+                "frame {i}: damage {} rects, {:.1}% of screen {rects:?}",
                 f.damage.len(),
-                100.0 * area as f64 / total
+                100.0 * area as f64 / c_area(&cap),
             );
         }
     }
