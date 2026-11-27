@@ -4,7 +4,7 @@
 //! device the compositor asks for (zero-copy to the encoder), or in SHM for
 //! debugging. The cursor is not painted into frames (TZ §4.6).
 
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -77,12 +77,29 @@ pub struct Capturer {
     first_frame: bool,
 }
 
+/// The capture DMA-BUF as an encoder needs to import it.
+#[derive(Debug, Clone, Copy)]
+pub struct DmaBufDesc<'a> {
+    /// One fd for the whole buffer object; all planes live in it.
+    pub fd: BorrowedFd<'a>,
+    pub size: usize,
+    pub drm_format: u32,
+    pub modifier: u64,
+    pub width: u32,
+    pub height: u32,
+    /// (offset, pitch) per plane (AMD DCC adds a metadata plane).
+    pub planes: [(u32, u32); 4],
+    pub plane_count: usize,
+}
+
 enum Buffer {
     DmaBuf {
         bo: gbm::BufferObject<()>,
         _device: gbm::Device<std::fs::File>,
         wl: WlBuffer,
         device_path: PathBuf,
+        fd: OwnedFd,
+        size: usize,
     },
     Shm {
         map: Mmap,
@@ -174,6 +191,36 @@ impl Capturer {
 
     pub fn constraints(&self) -> &Constraints {
         &self.state.constraints
+    }
+
+    /// Render node the DMA-BUF was allocated on (`None` for SHM).
+    pub fn device_path(&self) -> Option<&Path> {
+        match &self.buffer {
+            Buffer::DmaBuf { device_path, .. } => Some(device_path),
+            Buffer::Shm { .. } => None,
+        }
+    }
+
+    /// `None` for SHM buffers.
+    pub fn dmabuf(&self) -> Option<DmaBufDesc<'_>> {
+        let Buffer::DmaBuf { bo, fd, size, .. } = &self.buffer else {
+            return None;
+        };
+        let plane_count = bo.plane_count() as usize;
+        let mut planes = [(0, 0); 4];
+        for (i, p) in planes.iter_mut().enumerate().take(plane_count) {
+            *p = (bo.offset(i as i32), bo.stride_for_plane(i as i32));
+        }
+        Some(DmaBufDesc {
+            fd: fd.as_fd(),
+            size: *size,
+            drm_format: bo.format() as u32,
+            modifier: u64::from(bo.modifier()),
+            width: bo.width(),
+            height: bo.height(),
+            planes,
+            plane_count,
+        })
     }
 
     pub fn describe_buffer(&self) -> String {
@@ -331,11 +378,16 @@ fn alloc_dmabuf(
         (),
     );
     params.destroy();
+
+    let fd = bo.fd()?;
+    let size = rustix::fs::seek(&fd, rustix::fs::SeekFrom::End(0))? as usize;
     Ok(Buffer::DmaBuf {
         bo,
         _device: device,
         wl,
         device_path,
+        fd,
+        size,
     })
 }
 

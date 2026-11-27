@@ -2,6 +2,7 @@
 #[allow(dead_code)]
 mod backend;
 mod capture;
+mod encode;
 
 use anyhow::{Context, Result};
 use backend::{CompositorBackend, hyprland::HyprlandBackend};
@@ -17,14 +18,106 @@ fn main() -> Result<()> {
     match std::env::args().nth(1).as_deref() {
         Some("probe") => probe(),
         Some("capture") => capture_cmd(std::env::args().skip(2).collect()),
+        Some("encode") => encode_cmd(std::env::args().skip(2).collect()),
         _ => {
             eprintln!(
                 "usage:\n  headset-workspaces-server probe\n  \
-                 headset-workspaces-server capture <output> [--frames N] [--shm] [--dump FILE.ppm]"
+                 headset-workspaces-server capture <output> [--frames N] [--shm] [--dump FILE.ppm]\n  \
+                 headset-workspaces-server encode <output> [--frames N] [--fps N] [--bitrate KBPS] [--rc cbr|vbr|qvbr] [--out FILE.hevc]"
             );
             std::process::exit(2);
         }
     }
+}
+
+/// M0: capture → VAAPI HEVC, report per-frame encode time and sizes.
+fn encode_cmd(args: Vec<String>) -> Result<()> {
+    use capture::{BufferKind, Capturer};
+    use encode::{EncoderConfig, VaapiEncoder};
+    use std::io::Write;
+    use std::time::Instant;
+
+    let mut it = args.into_iter();
+    let output = it.next().context("missing <output>")?;
+    let (mut frames, mut fps, mut kbps, mut out_path) = (120u32, 60u32, 20_000u32, None);
+    let mut rc = encode::RateControl::Vbr;
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--frames" => frames = it.next().context("--frames N")?.parse()?,
+            "--fps" => fps = it.next().context("--fps N")?.parse()?,
+            "--bitrate" => kbps = it.next().context("--bitrate KBPS")?.parse()?,
+            "--rc" => rc = encode::RateControl::parse(&it.next().context("--rc cbr|vbr|qvbr")?)?,
+            "--out" => out_path = Some(std::path::PathBuf::from(it.next().context("--out FILE")?)),
+            other => anyhow::bail!("unknown argument {other}"),
+        }
+    }
+
+    let mut cap = Capturer::new(&output, BufferKind::DmaBuf)?;
+    println!("buffer: {}", cap.describe_buffer());
+    let device = cap.device_path().context("no DMA-BUF device")?.to_owned();
+    let (w, h) = (cap.constraints().width, cap.constraints().height);
+    let t = Instant::now();
+    let mut enc = VaapiEncoder::new(
+        &device,
+        EncoderConfig {
+            width: w,
+            height: h,
+            fps,
+            bitrate_kbps: kbps,
+            rate_control: rc,
+        },
+    )?;
+    println!(
+        "encoder: hevc_vaapi {w}x{h}@{fps} {kbps} kbps {rc:?} on {} (init {:.0} ms)",
+        device.display(),
+        t.elapsed().as_secs_f64() * 1e3
+    );
+
+    let mut file = out_path.as_ref().map(std::fs::File::create).transpose()?;
+    let (mut enc_ms, mut sizes, mut keys, mut empty) = (Vec::new(), Vec::new(), 0, 0);
+    let start = Instant::now();
+    for i in 0..frames {
+        let f = cap.capture()?;
+        let pts = f.ready.as_micros() as i64;
+        let t0 = Instant::now();
+        let force_idr = i == frames / 2; // exercise on-demand IDR mid-stream
+        let packets = enc.encode(&cap.dmabuf().context("no dmabuf")?, pts, force_idr)?;
+        enc_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+        if packets.is_empty() {
+            empty += 1;
+        }
+        for p in &packets {
+            sizes.push(p.data.len() as f64 / 1024.0);
+            if p.key {
+                keys += 1;
+                println!(
+                    "frame {i}: key packet {:.1} KiB{}",
+                    p.data.len() as f64 / 1024.0,
+                    if force_idr { " (forced)" } else { "" }
+                );
+            }
+            if let Some(f) = file.as_mut() {
+                f.write_all(&p.data)?;
+            }
+        }
+    }
+    let tail = enc.finish()?;
+    for p in &tail {
+        if let Some(f) = file.as_mut() {
+            f.write_all(&p.data)?;
+        }
+    }
+    let elapsed = start.elapsed().as_secs_f64();
+    println!(
+        "{frames} frames in {elapsed:.2}s; key packets {keys}; calls without output {empty}; flushed at end {}",
+        tail.len()
+    );
+    println!("encode call ms: {}", summary(&mut enc_ms));
+    println!("packet KiB: {}", summary(&mut sizes));
+    if let Some(p) = out_path {
+        println!("wrote {}", p.display());
+    }
+    Ok(())
 }
 
 /// M0 check: capture N frames from an existing output and report timing.

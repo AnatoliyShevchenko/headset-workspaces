@@ -390,7 +390,9 @@ headset-workspaces/
 - [x] VAAPI на AMD iGPU десктопа: HEVC/H.264 кодирование и intra refresh есть (см. 4.7).
 - [x] Ноутбук (Renoir, Mesa 26.3): HEVC Main/Main10 и H.264 кодирование, CBR/VBR, intra refresh есть; максимум 4096×4096. `eDP-1` и `boot_vga` — на AMD, так что Hyprland почти наверняка рендерит на AMD.
 - [x] Ноутбук, в запущенной сессии: Hyprland рендерит на AMD (`card1 becomes primary`, renderD128); протоколы захвата те же, что на десктопе (`ext-image-copy-capture-v1`, `wlr-screencopy` v3, `ext-workspace-v1`). При закрытой крышке `eDP-1` остаётся включённым — выключать его должен сервер (4.2).
-- [ ] Как включить intra refresh: libva напрямую или gstreamer `vah265enc`.
+- [x] Как включить intra refresh: ни `hevc_vaapi`, ни `hevc_vulkan` (ffmpeg 9.1) его не дают; `cros-codecs` кодирует через VAAPI только H.264/AV1/VP9. **Решение для MVP:** `ffmpeg-next` + `hevc_vaapi`, бесконечный GOP, IDR при старте и по `RecoveryRequest`. Intra refresh — после замеров Wi-Fi (M5), если IDR окажутся частыми (варианты: cros-codecs H.264 + свой RIR, или свой HEVC поверх libva).
+- [x] **Энкодер (M0) работает** на десктопе (`DP-1` 1080×1920@60, debug-сборка): DMA-BUF → `hwmap` → `scale_vaapi` (NV12) → `hevc_vaapi`, без копий на CPU. RGB напрямую энкодер не принимает. Вызов `encode` 3.7–5.5 мс (p95), пакет выходит в том же вызове (`async_depth=1`). Поток декодируется без ошибок, текст читается.
+- [x] Режим битрейта: **VBR** (пик 20 Мбит/с): обычный кадр ~2–6 КиБ, IDR 225–270 КиБ. CBR раздувает каждый кадр до бюджета (~41 КиБ) — не годится. `max_frame_size` Mesa фактически не соблюдает. Крупные IDR — забота пейсинга (M5).
 - [x] `output create headless <name>` — имя задать нельзя (0.57.2).
 - [x] `eval hl.monitor({...})` для headless-монитора применяется сразу (проверено на десктопе: позиция и масштаб поменялись, `ok`). Новый headless создаётся с масштабом 2 и получает новый пустой workspace → режим и масштаб выставлять всегда явно. Существующие workspace'ы не трогаются; после `output remove` пустой workspace исчезает.
 - [ ] Выключение/включение `eDP-1` через `hl.monitor` — проверить на ноуте.
