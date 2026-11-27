@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/protocol", "crates/server", "crates/quest", "crates/desktop"]
+members = ["crates/protocol", "crates/transport", "crates/server", "crates/quest", "crates/desktop"]
 
 [workspace.package]
 version = "0.1.0"
@@ -9,6 +9,7 @@ license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 headset-workspaces-protocol = { path = "crates/protocol" }
+headset-workspaces-transport = { path = "crates/transport" }
 
 anyhow = "1"
 thiserror = "2"

@@ -2,8 +2,11 @@
 #[allow(dead_code)]
 mod backend;
 mod capture;
+mod cleanup;
 mod encode;
 mod keepalive;
+mod pipeline;
+mod serve;
 
 use anyhow::{Context, Result};
 use backend::{CompositorBackend, hyprland::HyprlandBackend};
@@ -21,12 +24,14 @@ fn main() -> Result<()> {
         Some("capture") => capture_cmd(std::env::args().skip(2).collect()),
         Some("encode") => encode_cmd(std::env::args().skip(2).collect()),
         Some("view") => view_cmd(std::env::args().skip(2).collect()),
+        Some("serve") => serve_cmd(std::env::args().skip(2).collect()),
         _ => {
             eprintln!(
                 "usage:\n  headset-workspaces-server probe\n  \
                  headset-workspaces-server capture <output> [--frames N] [--shm] [--dump FILE.ppm]\n  \
                  headset-workspaces-server encode <output> [--frames N] [--fps N] [--bitrate KBPS] [--rc cbr|vbr|qvbr] [--quality Q] [--out FILE.hevc] [--dump LAST.ppm]\n  \
-                 headset-workspaces-server view [--mode WxH@FPS] [--bitrate KBPS]   (HEVC to stdout; pipe into ffplay)"
+                 headset-workspaces-server view [--mode WxH@FPS] [--bitrate KBPS]   (HEVC to stdout; pipe into mpv)\n  \
+                 headset-workspaces-server serve [--listen ADDR:PORT] [--mode WxH@FPS] [--bitrate KBPS] [--quality Q]"
             );
             std::process::exit(2);
         }
@@ -262,20 +267,6 @@ fn probe() -> Result<()> {
     Ok(())
 }
 
-/// Headless output created by `view`; removed exactly once by whoever gets
-/// there first (normal exit, Ctrl-C/SIGTERM, ffplay closing the pipe).
-static VIEW_OUTPUT: std::sync::Mutex<Option<backend::OutputName>> = std::sync::Mutex::new(None);
-
-fn remove_view_output() {
-    let Some(name) = VIEW_OUTPUT.lock().unwrap_or_else(|e| e.into_inner()).take() else {
-        return;
-    };
-    match HyprlandBackend::connect().and_then(|mut b| b.remove_virtual_output(&name)) {
-        Ok(()) => eprintln!("removed {}", name.0),
-        Err(e) => eprintln!("FAILED to remove {}: {e:#}", name.0),
-    }
-}
-
 fn parse_mode(s: &str) -> Result<backend::Mode> {
     let (size, rate) = s.split_once('@').context("mode is WxH@FPS")?;
     let (w, h) = size.split_once('x').context("mode is WxH@FPS")?;
@@ -288,9 +279,6 @@ fn parse_mode(s: &str) -> Result<backend::Mode> {
 
 /// QVBR quality picked in M0 (TZ §4.7): text stays sharp, static screen ≈ 0.
 const DEFAULT_QVBR_QUALITY: u32 = 25;
-
-/// HEVC access unit delimiter NAL (type 35, pic_type 2 = any slice type).
-const HEVC_AUD: &[u8] = &[0, 0, 0, 1, 0x46, 0x01, 0x50];
 
 /// M0 end-to-end: headless monitor → capture → HEVC on stdout.
 /// `server view | ffplay -fflags nobuffer -flags low_delay -framedrop -f hevc -`
@@ -333,7 +321,7 @@ fn view_cmd(args: Vec<String>) -> Result<()> {
         let stop = stop.clone();
         move || {
             stop.store(true, Ordering::SeqCst);
-            remove_view_output();
+            cleanup::remove_all();
         }
     };
     ctrlc::set_handler(request_stop.clone())?;
@@ -373,7 +361,7 @@ fn view_cmd(args: Vec<String>) -> Result<()> {
         "created {} {}x{}@{fps} at {right},0",
         name.0, mode.width, mode.height
     );
-    *VIEW_OUTPUT.lock().unwrap() = Some(name.clone());
+    cleanup::track(&name);
 
     let result = (|| -> Result<()> {
         let _keepalive = keepalive::KeepAlive::start(&name.0)?;
@@ -436,7 +424,7 @@ fn view_cmd(args: Vec<String>) -> Result<()> {
                 // An AUD right after the frame closes it immediately.
                 if out
                     .write_all(&p.data)
-                    .and_then(|_| out.write_all(HEVC_AUD))
+                    .and_then(|_| out.write_all(headset_workspaces_protocol::video::HEVC_AUD))
                     .and_then(|_| out.flush())
                     .is_err()
                 {
@@ -465,6 +453,38 @@ fn view_cmd(args: Vec<String>) -> Result<()> {
         Ok(())
     })();
     stop.store(true, Ordering::SeqCst);
-    remove_view_output();
+    cleanup::remove_all();
+    result
+}
+
+/// M1: QUIC server; a client gets one VR monitor while connected.
+fn serve_cmd(args: Vec<String>) -> Result<()> {
+    let mut it = args.into_iter();
+    let mut listen: std::net::SocketAddr =
+        format!("0.0.0.0:{}", headset_workspaces_protocol::DEFAULT_PORT).parse()?;
+    let mut cfg = pipeline::PipelineConfig {
+        mode: parse_mode("1920x1080@60")?,
+        peak_kbps: 20_000,
+        quality: DEFAULT_QVBR_QUALITY,
+    };
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--listen" => listen = it.next().context("--listen ADDR:PORT")?.parse()?,
+            "--mode" => cfg.mode = parse_mode(&it.next().context("--mode WxH@FPS")?)?,
+            "--bitrate" => cfg.peak_kbps = it.next().context("--bitrate KBPS")?.parse()?,
+            "--quality" => cfg.quality = it.next().context("--quality Q")?.parse()?,
+            other => anyhow::bail!("unknown argument {other}"),
+        }
+    }
+    // Never leave a stray monitor behind (TZ §4.2).
+    ctrlc::set_handler(|| {
+        cleanup::remove_all();
+        std::process::exit(130);
+    })?;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let result = rt.block_on(serve::serve(listen, cfg));
+    cleanup::remove_all();
     result
 }

@@ -6,8 +6,16 @@
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
+pub mod video;
+
 /// Bumped on every incompatible change; checked in the handshake.
 pub const PROTOCOL_VERSION: u32 = 1;
+
+/// QUIC ALPN identifier.
+pub const ALPN: &[u8] = b"headset-workspaces/1";
+
+/// Default server UDP port.
+pub const DEFAULT_PORT: u16 = 47800;
 
 /// Server-side identifier of a VR monitor slot (`VR-1` … `VR-N`, TZ §4.2.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -150,6 +158,8 @@ pub struct VideoPacket {
     pub data_count: u16,
     /// FEC parity packets in the frame.
     pub fec_count: u16,
+    /// Frame decodes on its own (IDR); the client can resync on it.
+    pub key: bool,
     pub timestamp: Timestamp,
     pub payload: Vec<u8>,
 }
@@ -206,6 +216,7 @@ mod tests {
             packet_idx: 7,
             data_count: 40,
             fec_count: 4,
+            key: false,
             timestamp: 1_700_000_000_000,
             payload: payload.clone(),
         });

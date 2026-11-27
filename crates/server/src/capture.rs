@@ -73,9 +73,19 @@ pub struct Capturer {
     queue: EventQueue<State>,
     state: State,
     session: ExtImageCopyCaptureSessionV1,
-    buffer: Buffer,
-    first_frame: bool,
+    /// Two buffers: the compositor fills one while the encoder reads the
+    /// other, so capture and encode overlap instead of adding up.
+    buffers: Vec<Buffer>,
+    /// Buffers never captured into yet (need full damage once).
+    fresh: Vec<bool>,
+    /// Buffer holding the last completed frame.
+    current: usize,
+    /// Capture in flight: frame object and its buffer.
+    pending: Option<(ExtImageCopyCaptureFrameV1, usize)>,
 }
+
+/// Capture buffers per session.
+const BUFFERS: usize = 2;
 
 /// The capture DMA-BUF as an encoder needs to import it.
 #[derive(Debug, Clone, Copy)]
@@ -171,21 +181,28 @@ impl Capturer {
         }
 
         let c = state.constraints.clone();
-        let buffer = match kind {
-            BufferKind::DmaBuf => {
-                let dmabuf = dmabuf.context("compositor lacks zwp_linux_dmabuf_v1")?;
-                alloc_dmabuf(&c, &dmabuf, &qh)?
-            }
-            BufferKind::Shm => alloc_shm(&c, &shm, &qh)?,
-        };
+        let mut buffers = Vec::with_capacity(BUFFERS);
+        for _ in 0..BUFFERS {
+            buffers.push(match kind {
+                BufferKind::DmaBuf => {
+                    let dmabuf = dmabuf
+                        .as_ref()
+                        .context("compositor lacks zwp_linux_dmabuf_v1")?;
+                    alloc_dmabuf(&c, dmabuf, &qh)?
+                }
+                BufferKind::Shm => alloc_shm(&c, &shm, &qh)?,
+            });
+        }
         queue.roundtrip(&mut state)?;
 
         Ok(Self {
             queue,
             state,
             session,
-            buffer,
-            first_frame: true,
+            buffers,
+            fresh: vec![true; BUFFERS],
+            current: 0,
+            pending: None,
         })
     }
 
@@ -195,15 +212,16 @@ impl Capturer {
 
     /// Render node the DMA-BUF was allocated on (`None` for SHM).
     pub fn device_path(&self) -> Option<&Path> {
-        match &self.buffer {
+        match &self.buffers[0] {
             Buffer::DmaBuf { device_path, .. } => Some(device_path),
             Buffer::Shm { .. } => None,
         }
     }
 
-    /// `None` for SHM buffers.
+    /// The last completed frame's buffer (`None` for SHM). Stays valid
+    /// while the next capture (`begin`) fills the other buffer.
     pub fn dmabuf(&self) -> Option<DmaBufDesc<'_>> {
-        let Buffer::DmaBuf { bo, fd, size, .. } = &self.buffer else {
+        let Buffer::DmaBuf { bo, fd, size, .. } = &self.buffers[self.current] else {
             return None;
         };
         let plane_count = bo.plane_count() as usize;
@@ -224,7 +242,7 @@ impl Capturer {
     }
 
     pub fn describe_buffer(&self) -> String {
-        match &self.buffer {
+        match &self.buffers[0] {
             Buffer::DmaBuf {
                 bo, device_path, ..
             } => format!(
@@ -240,19 +258,31 @@ impl Capturer {
         }
     }
 
-    /// Blocks until the compositor has new content and copies it into the
-    /// buffer. A static screen means this waits (damage-driven capture).
-    pub fn capture(&mut self) -> Result<FrameInfo> {
+    /// Starts capturing the next frame into the free buffer (no-op if a
+    /// capture is already in flight). Returns immediately.
+    pub fn begin(&mut self) {
+        if self.pending.is_some() {
+            return;
+        }
+        let idx = (self.current + 1) % self.buffers.len();
         let qh = self.queue.handle();
         let frame = self.session.create_frame(&qh, ());
-        frame.attach_buffer(self.buffer.wl());
-        if self.first_frame {
+        frame.attach_buffer(self.buffers[idx].wl());
+        if std::mem::replace(&mut self.fresh[idx], false) {
             let c = &self.state.constraints;
             frame.damage_buffer(0, 0, c.width as i32, c.height as i32);
-            self.first_frame = false;
         }
         self.state.frame = FrameState::default();
         frame.capture();
+        let _ = self.queue.flush();
+        self.pending = Some((frame, idx));
+    }
+
+    /// Blocks until the in-flight capture (started by `begin`, or now) is
+    /// done; its buffer becomes `current`. A static screen means this waits.
+    pub fn finish(&mut self) -> Result<FrameInfo> {
+        self.begin();
+        let (frame, idx) = self.pending.take().expect("begin() sets pending");
         let result = loop {
             if self.state.frame.ready {
                 break Ok(());
@@ -266,12 +296,18 @@ impl Capturer {
         };
         frame.destroy();
         result?;
+        self.current = idx;
         let f = std::mem::take(&mut self.state.frame);
         Ok(FrameInfo {
             damage: f.damage,
             presented: f.presented,
             ready: monotonic_now(),
         })
+    }
+
+    /// `begin` + `finish`: one frame, no overlap (debug tools).
+    pub fn capture(&mut self) -> Result<FrameInfo> {
+        self.finish()
     }
 
     /// Writes the current buffer as a binary PPM (for eyeballing).
@@ -286,7 +322,7 @@ impl Capturer {
                 }
             }
         };
-        match &self.buffer {
+        match &self.buffers[self.current] {
             Buffer::Shm { map, stride, .. } => push_rows(map.as_slice(), *stride as usize),
             Buffer::DmaBuf { bo, .. } => {
                 // gbm_bo_map detiles via a GPU blit on Mesa; fine for debugging.

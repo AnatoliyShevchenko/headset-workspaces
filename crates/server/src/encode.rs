@@ -34,6 +34,9 @@ pub struct EncoderConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RateControl {
     Cbr,
+    /// Constant QP (`quality` = QP). Fallback where QVBR isn't supported
+    /// (Renoir): fixed quality, static frames ≈ 0, but no bitrate cap.
+    Cqp,
     Vbr,
     Qvbr,
 }
@@ -42,6 +45,7 @@ impl RateControl {
     pub fn parse(s: &str) -> Result<Self> {
         Ok(match s.to_ascii_lowercase().as_str() {
             "cbr" => Self::Cbr,
+            "cqp" => Self::Cqp,
             "vbr" => Self::Vbr,
             "qvbr" => Self::Qvbr,
             _ => bail!("unknown rate control {s}"),
@@ -51,6 +55,7 @@ impl RateControl {
     fn ffmpeg_name(self) -> &'static CStr {
         match self {
             Self::Cbr => c"CBR",
+            Self::Cqp => c"CQP",
             Self::Vbr => c"VBR",
             Self::Qvbr => c"QVBR",
         }
@@ -105,7 +110,29 @@ fn check(ret: c_int, what: &str) -> Result<c_int> {
 
 impl VaapiEncoder {
     /// `device` is the render node the capture buffers live on.
+    /// Opens the encoder; if the driver lacks QVBR (e.g. Renoir/VCN 2),
+    /// falls back to CQP at the same quality level.
     pub fn new(device: &Path, cfg: EncoderConfig) -> Result<Self> {
+        match Self::open(device, cfg.clone()) {
+            Err(e) if cfg.rate_control == RateControl::Qvbr => {
+                tracing::warn!("QVBR unavailable ({e:#}); falling back to CQP");
+                Self::open(
+                    device,
+                    EncoderConfig {
+                        rate_control: RateControl::Cqp,
+                        ..cfg
+                    },
+                )
+            }
+            r => r,
+        }
+    }
+
+    pub fn rate_control(&self) -> RateControl {
+        self.cfg.rate_control
+    }
+
+    fn open(device: &Path, cfg: EncoderConfig) -> Result<Self> {
         let mut this = Self {
             drm_device: ptr::null_mut(),
             drm_frames: ptr::null_mut(),
@@ -257,10 +284,15 @@ impl VaapiEncoder {
                 0,
             );
             ff::av_dict_set(&mut opts, c"async_depth".as_ptr(), c"1".as_ptr(), 0);
-            // Cap single frames (mainly IDR) so one keyframe doesn't flood
-            // Wi-Fi: ~4 frames' worth of the peak bitrate.
-            let max_frame = CString::new((bps / 8 / self.cfg.fps as i64 * 4).to_string())?;
-            ff::av_dict_set(&mut opts, c"max_frame_size".as_ptr(), max_frame.as_ptr(), 0);
+            if self.cfg.rate_control != RateControl::Cqp {
+                // Cap single frames (mainly IDR) so one keyframe doesn't flood
+                // Wi-Fi: ~4 frames' worth of the peak bitrate (CQP rejects it).
+                let max_frame = CString::new((bps / 8 / self.cfg.fps as i64 * 4).to_string())?;
+                ff::av_dict_set(&mut opts, c"max_frame_size".as_ptr(), max_frame.as_ptr(), 0);
+            } else {
+                let qp = CString::new(self.cfg.quality.unwrap_or(25).to_string())?;
+                ff::av_dict_set(&mut opts, c"qp".as_ptr(), qp.as_ptr(), 0);
+            }
             let ret = ff::avcodec_open2(self.enc, codec, &mut opts);
             ff::av_dict_free(&mut opts);
             check(ret, "open hevc_vaapi")?;
