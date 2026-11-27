@@ -167,6 +167,7 @@ struct HyprMonitor {
     x: i32,
     y: i32,
     scale: f64,
+    transform: u32,
     disabled: bool,
 }
 
@@ -220,6 +221,7 @@ impl CompositorBackend for HyprlandBackend {
                     mode: rule.mode,
                     position: rule.pos,
                     scale: rule.scale,
+                    transform: m.transform,
                     enabled: !m.disabled,
                     description: m.description,
                     name: OutputName(m.name),

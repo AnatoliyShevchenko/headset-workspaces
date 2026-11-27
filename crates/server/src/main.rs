@@ -3,6 +3,7 @@
 mod backend;
 mod capture;
 mod encode;
+mod keepalive;
 
 use anyhow::{Context, Result};
 use backend::{CompositorBackend, hyprland::HyprlandBackend};
@@ -19,11 +20,13 @@ fn main() -> Result<()> {
         Some("probe") => probe(),
         Some("capture") => capture_cmd(std::env::args().skip(2).collect()),
         Some("encode") => encode_cmd(std::env::args().skip(2).collect()),
+        Some("view") => view_cmd(std::env::args().skip(2).collect()),
         _ => {
             eprintln!(
                 "usage:\n  headset-workspaces-server probe\n  \
                  headset-workspaces-server capture <output> [--frames N] [--shm] [--dump FILE.ppm]\n  \
-                 headset-workspaces-server encode <output> [--frames N] [--fps N] [--bitrate KBPS] [--rc cbr|vbr|qvbr] [--out FILE.hevc]"
+                 headset-workspaces-server encode <output> [--frames N] [--fps N] [--bitrate KBPS] [--rc cbr|vbr|qvbr] [--out FILE.hevc]\n  \
+                 headset-workspaces-server view [--mode WxH@FPS] [--bitrate KBPS]   (HEVC to stdout; pipe into ffplay)"
             );
             std::process::exit(2);
         }
@@ -244,4 +247,178 @@ fn probe() -> Result<()> {
     }
     println!("cursor: {:?}", backend.cursor_position()?);
     Ok(())
+}
+
+/// Headless output created by `view`; removed exactly once by whoever gets
+/// there first (normal exit, Ctrl-C/SIGTERM, ffplay closing the pipe).
+static VIEW_OUTPUT: std::sync::Mutex<Option<backend::OutputName>> = std::sync::Mutex::new(None);
+
+fn remove_view_output() {
+    let Some(name) = VIEW_OUTPUT.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+        return;
+    };
+    match HyprlandBackend::connect().and_then(|mut b| b.remove_virtual_output(&name)) {
+        Ok(()) => eprintln!("removed {}", name.0),
+        Err(e) => eprintln!("FAILED to remove {}: {e:#}", name.0),
+    }
+}
+
+fn parse_mode(s: &str) -> Result<backend::Mode> {
+    let (size, rate) = s.split_once('@').context("mode is WxH@FPS")?;
+    let (w, h) = size.split_once('x').context("mode is WxH@FPS")?;
+    Ok(backend::Mode {
+        width: w.parse()?,
+        height: h.parse()?,
+        refresh_mhz: rate.parse::<u32>()? * 1000,
+    })
+}
+
+/// HEVC access unit delimiter NAL (type 35, pic_type 2 = any slice type).
+const HEVC_AUD: &[u8] = &[0, 0, 0, 1, 0x46, 0x01, 0x50];
+
+/// M0 end-to-end: headless monitor → capture → HEVC on stdout.
+/// `server view | ffplay -fflags nobuffer -flags low_delay -framedrop -f hevc -`
+///
+/// Stopping removes the monitor right away (even on a static screen): that
+/// makes the blocked capture fail, so the loop ends and prints stats.
+fn view_cmd(args: Vec<String>) -> Result<()> {
+    use backend::Position;
+    use capture::{BufferKind, Capturer};
+    use encode::{EncoderConfig, RateControl, VaapiEncoder};
+    use std::io::Write;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    let mut it = args.into_iter();
+    let (mut mode, mut kbps) = (parse_mode("1920x1080@60")?, 20_000u32);
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--mode" => mode = parse_mode(&it.next().context("--mode WxH@FPS")?)?,
+            "--bitrate" => kbps = it.next().context("--bitrate KBPS")?.parse()?,
+            other => anyhow::bail!("unknown argument {other}"),
+        }
+    }
+    let fps = mode.refresh_mhz / 1000;
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let request_stop = {
+        let stop = stop.clone();
+        move || {
+            stop.store(true, Ordering::SeqCst);
+            remove_view_output();
+        }
+    };
+    ctrlc::set_handler(request_stop.clone())?;
+    // ffplay closed → POLLERR on our end of the pipe, even with no frames to write.
+    {
+        let (stop, request_stop) = (stop.clone(), request_stop.clone());
+        std::thread::spawn(move || {
+            use rustix::event::{PollFd, PollFlags, Timespec, poll};
+            let stdout = std::io::stdout();
+            let timeout = Timespec {
+                tv_sec: 0,
+                tv_nsec: 200_000_000,
+            };
+            while !stop.load(Ordering::SeqCst) {
+                let mut fds = [PollFd::new(&stdout, PollFlags::empty())];
+                if poll(&mut fds, Some(&timeout)).is_ok()
+                    && fds[0].revents().intersects(PollFlags::ERR | PollFlags::HUP)
+                {
+                    eprintln!("output pipe closed");
+                    request_stop();
+                }
+            }
+        });
+    }
+
+    let mut backend = HyprlandBackend::connect()?;
+    // Directly right of the rightmost output, so the cursor can cross over.
+    let right = backend
+        .outputs()?
+        .iter()
+        .filter(|o| o.enabled)
+        .map(|o| o.position.x + o.logical_size().0)
+        .max()
+        .unwrap_or(0);
+    let name = backend.create_virtual_output(mode, Position { x: right, y: 0 })?;
+    eprintln!(
+        "created {} {}x{}@{fps} at {right},0",
+        name.0, mode.width, mode.height
+    );
+    *VIEW_OUTPUT.lock().unwrap() = Some(name.clone());
+
+    let result = (|| -> Result<()> {
+        let _keepalive = keepalive::KeepAlive::start(&name.0)?;
+        let mut cap = Capturer::new(&name.0, BufferKind::DmaBuf)?;
+        let device = cap.device_path().context("no DMA-BUF device")?.to_owned();
+        let (w, h) = (cap.constraints().width, cap.constraints().height);
+        let mut enc = VaapiEncoder::new(
+            &device,
+            EncoderConfig {
+                width: w,
+                height: h,
+                fps,
+                bitrate_kbps: kbps,
+                rate_control: RateControl::Vbr,
+            },
+        )?;
+        eprintln!("streaming {w}x{h} HEVC VBR {kbps} kbps; close ffplay or Ctrl-C to stop");
+
+        let mut out = std::io::stdout().lock();
+        let (mut intervals, mut enc_ms, mut bytes, mut frames) =
+            (Vec::new(), Vec::new(), 0usize, 0u32);
+        let mut last = None;
+        // Debug viewer only: periodic IDR so ffplay can (re)join at any time.
+        let mut last_idr: Option<Instant> = None;
+        let start = Instant::now();
+        while !stop.load(Ordering::SeqCst) {
+            let f = match cap.capture() {
+                Ok(f) => f,
+                Err(_) if stop.load(Ordering::SeqCst) => break, // output removed on purpose
+                Err(e) => return Err(e),
+            };
+            if let Some(prev) = last.replace(f.ready) {
+                intervals.push((f.ready - prev).as_secs_f64() * 1e3);
+            }
+            let force_idr = last_idr.is_none_or(|t| t.elapsed() >= Duration::from_secs(2));
+            let t0 = Instant::now();
+            let packets = enc.encode(
+                &cap.dmabuf().context("no dmabuf")?,
+                f.ready.as_micros() as i64,
+                force_idr,
+            )?;
+            enc_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+            frames += 1;
+            for p in packets {
+                if p.key {
+                    last_idr = Some(Instant::now());
+                }
+                bytes += p.data.len();
+                // A raw Annex B parser only knows a frame ended when the next
+                // start code arrives; on a quiet screen that's seconds later.
+                // An AUD right after the frame closes it immediately.
+                if out
+                    .write_all(&p.data)
+                    .and_then(|_| out.write_all(HEVC_AUD))
+                    .and_then(|_| out.flush())
+                    .is_err()
+                {
+                    request_stop();
+                    break;
+                }
+            }
+        }
+        let secs = start.elapsed().as_secs_f64();
+        eprintln!(
+            "{frames} frames in {secs:.1}s, avg {:.2} Mbit/s",
+            bytes as f64 * 8.0 / secs / 1e6
+        );
+        eprintln!("frame interval ms: {}", summary(&mut intervals));
+        eprintln!("encode call ms: {}", summary(&mut enc_ms));
+        Ok(())
+    })();
+    stop.store(true, Ordering::SeqCst);
+    remove_view_output();
+    result
 }

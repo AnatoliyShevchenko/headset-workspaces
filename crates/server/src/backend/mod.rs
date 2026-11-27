@@ -39,8 +39,25 @@ pub struct OutputInfo {
     pub mode: Mode,
     pub position: Position,
     pub scale: f64,
+    /// wl_output transform (0–7); odd values rotate by 90°/270°.
+    pub transform: u32,
     pub enabled: bool,
     pub virtual_output: bool,
+}
+
+impl OutputInfo {
+    /// Size in global layout coordinates (after rotation and scale).
+    pub fn logical_size(&self) -> (i32, i32) {
+        let (w, h) = if self.transform % 2 == 1 {
+            (self.mode.height, self.mode.width)
+        } else {
+            (self.mode.width, self.mode.height)
+        };
+        (
+            (w as f64 / self.scale).round() as i32,
+            (h as f64 / self.scale).round() as i32,
+        )
+    }
 }
 
 /// Compositor workspace id (Hyprland: numeric, may be negative for special ones).
