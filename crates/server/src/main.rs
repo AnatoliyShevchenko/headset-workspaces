@@ -5,6 +5,7 @@ mod capture;
 mod cleanup;
 mod encode;
 mod keepalive;
+mod pairing;
 mod pipeline;
 mod serve;
 
@@ -25,13 +26,18 @@ fn main() -> Result<()> {
         Some("encode") => encode_cmd(std::env::args().skip(2).collect()),
         Some("view") => view_cmd(std::env::args().skip(2).collect()),
         Some("serve") => serve_cmd(std::env::args().skip(2).collect()),
+        Some("token") => {
+            println!("{}", pairing::load_or_create()?.0);
+            Ok(())
+        }
         _ => {
             eprintln!(
                 "usage:\n  headset-workspaces-server probe\n  \
                  headset-workspaces-server capture <output> [--frames N] [--shm] [--dump FILE.ppm]\n  \
                  headset-workspaces-server encode <output> [--frames N] [--fps N] [--bitrate KBPS] [--rc cbr|vbr|qvbr] [--quality Q] [--out FILE.hevc] [--dump LAST.ppm]\n  \
                  headset-workspaces-server view [--mode WxH@FPS] [--bitrate KBPS]   (HEVC to stdout; pipe into mpv)\n  \
-                 headset-workspaces-server serve [--listen ADDR:PORT] [--mode WxH@FPS] [--bitrate KBPS] [--quality Q]"
+                 headset-workspaces-server serve [--listen ADDR:PORT] [--mode WxH@FPS] [--bitrate KBPS] [--quality Q]\n  \
+                 headset-workspaces-server token   (print the pairing token clients must send)"
             );
             std::process::exit(2);
         }
@@ -481,10 +487,15 @@ fn serve_cmd(args: Vec<String>) -> Result<()> {
         cleanup::remove_all();
         std::process::exit(130);
     })?;
+    let (token, token_path) = pairing::load_or_create()?;
+    tracing::info!(
+        "clients need the pairing token from {} (`headset-workspaces-server token`)",
+        token_path.display()
+    );
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    let result = rt.block_on(serve::serve(listen, cfg));
+    let result = rt.block_on(serve::serve(listen, cfg, token));
     cleanup::remove_all();
     result
 }

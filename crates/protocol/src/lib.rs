@@ -9,10 +9,12 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 pub mod video;
 
 /// Bumped on every incompatible change; checked in the handshake.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// QUIC ALPN identifier.
-pub const ALPN: &[u8] = b"headset-workspaces/1";
+/// Carries the protocol version, so a mismatched peer fails the TLS
+/// handshake instead of misparsing messages (keep in sync, see test).
+pub const ALPN: &[u8] = b"headset-workspaces/2";
 
 /// Default server UDP port.
 pub const DEFAULT_PORT: u16 = 47800;
@@ -68,6 +70,9 @@ pub struct StreamConfig {
 pub enum Control {
     Hello {
         protocol_version: u32,
+        /// Pairing token from the server's config (see `server token`);
+        /// without it the server creates no monitor.
+        token: String,
         capabilities: Capabilities,
     },
     Welcome {
@@ -197,6 +202,7 @@ mod tests {
     fn control_roundtrip() {
         let msg = Control::Hello {
             protocol_version: PROTOCOL_VERSION,
+            token: "0123456789abcdef".into(),
             capabilities: Capabilities {
                 decoders: vec![Codec::Hevc, Codec::H264],
                 max_monitors: 3,
@@ -227,5 +233,13 @@ mod tests {
             bytes.len() - payload.len()
         );
         assert_eq!(decode::<Media>(&bytes).unwrap(), msg);
+    }
+
+    #[test]
+    fn alpn_matches_protocol_version() {
+        assert_eq!(
+            ALPN,
+            format!("headset-workspaces/{PROTOCOL_VERSION}").as_bytes()
+        );
     }
 }

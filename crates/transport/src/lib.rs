@@ -162,6 +162,14 @@ impl ControlSender {
         Ok(())
     }
 
+    /// Ends our side of the control stream and waits (briefly) until the
+    /// peer has read everything, so a final `Reject` actually arrives.
+    pub async fn finish(&mut self) {
+        if self.send.finish().is_ok() {
+            let _ = tokio::time::timeout(Duration::from_secs(1), self.send.stopped()).await;
+        }
+    }
+
     pub fn close(&self, reason: &str) {
         self.conn.close(0u32.into(), reason.as_bytes());
     }

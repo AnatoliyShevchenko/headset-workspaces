@@ -27,17 +27,33 @@ fn main() -> Result<()> {
         .with_writer(std::io::stderr)
         .init();
 
-    let target = std::env::args().nth(1).context(
-        "usage: headset-workspaces-desktop HOST[:PORT] | mpv --profile=low-latency --untimed --demuxer-lavf-format=hevc -",
-    )?;
-    let addr = resolve(&target)?;
+    const USAGE: &str = "usage: headset-workspaces-desktop HOST[:PORT] [--token TOKEN] | mpv --profile=low-latency --untimed --demuxer-lavf-format=hevc -\n\
+        (token: `headset-workspaces-server token` on the server, or env HW_TOKEN)";
+    let mut args = std::env::args().skip(1);
+    let (mut target, mut token) = (None, std::env::var("HW_TOKEN").ok());
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--token" => token = Some(args.next().context(USAGE)?),
+            _ if target.is_none() => target = Some(a),
+            _ => bail!("{USAGE}"),
+        }
+    }
+    let addr = resolve(&target.context(USAGE)?)?;
+    let token = token.context("no pairing token (--token or HW_TOKEN)")?;
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    rt.block_on(run(addr))
+    rt.block_on(run(addr, token))
 }
 
+/// `1.2.3.4`, `1.2.3.4:5`, `::1`, `[::1]:5`, `host`, `host:5`.
 fn resolve(target: &str) -> Result<SocketAddr> {
+    if let Ok(addr) = target.parse::<SocketAddr>() {
+        return Ok(addr);
+    }
+    if let Ok(ip) = target.parse::<std::net::IpAddr>() {
+        return Ok(SocketAddr::new(ip, DEFAULT_PORT));
+    }
     let with_port = if target.contains(':') {
         target.to_owned()
     } else {
@@ -53,7 +69,7 @@ fn now_us(start: Instant) -> u64 {
     start.elapsed().as_micros() as u64
 }
 
-async fn run(addr: SocketAddr) -> Result<()> {
+async fn run(addr: SocketAddr, token: String) -> Result<()> {
     let start = Instant::now();
     let session = headset_workspaces_transport::connect(addr).await?;
     let (media, mut ctl_tx, mut ctl_rx) = session.split();
@@ -61,6 +77,7 @@ async fn run(addr: SocketAddr) -> Result<()> {
     ctl_tx
         .send(&Control::Hello {
             protocol_version: PROTOCOL_VERSION,
+            token,
             capabilities: Capabilities {
                 decoders: vec![Codec::Hevc],
                 max_monitors: 1,
@@ -91,10 +108,15 @@ async fn run(addr: SocketAddr) -> Result<()> {
     let mut reasm = Reassembler::default();
     let mut last_recovery: Option<Instant> = None;
     let mut ping = tokio::time::interval(Duration::from_secs(1));
-    let mut report = tokio::time::interval(Duration::from_secs(2));
+    // First report after a full period, not immediately.
+    let mut report = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_secs(2),
+        Duration::from_secs(2),
+    );
     let (mut frames, mut bytes, mut keys, mut lost, mut dropped_out) =
         (0u64, 0u64, 0u64, 0u64, 0u64);
     let mut rtt_ms = f64::NAN;
+    let mut last_report = Instant::now();
     let mut seq = 0u32;
 
     let result: Result<()> = loop {
@@ -111,33 +133,39 @@ async fn run(addr: SocketAddr) -> Result<()> {
         tokio::select! {
             m = media.recv() => {
                 let Media::Video(p) = (match m { Ok(m) => m, Err(e) => break Err(e) }) else { continue };
-                for ev in reasm.push(p) {
-                    match ev {
-                        Reassembled::Frame(f) => {
-                            frames += 1;
-                            bytes += f.data.len() as u64;
-                            keys += f.key as u64;
-                            match out_tx.try_send(f.data) {
-                                Ok(()) => {}
-                                Err(std::sync::mpsc::TrySendError::Full(_)) => {
-                                    // a dropped P-frame breaks the chain → resync on IDR
-                                    dropped_out += 1;
-                                    reasm.resync();
-                                }
-                                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
-                                    tracing::info!("player closed");
-                                    ctl_tx.close("player closed");
-                                    break;
-                                }
+                let mut player_gone = false;
+                reasm.push_with(p, |ev| match ev {
+                    Reassembled::Frame(f) => {
+                        let (len, key) = (f.data.len() as u64, f.key);
+                        match out_tx.try_send(f.data) {
+                            Ok(()) => {
+                                frames += 1;
+                                bytes += len;
+                                keys += key as u64;
+                                true
+                            }
+                            // Refused: the reassembler holds back P-frames until an IDR.
+                            Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                                dropped_out += 1;
+                                false
+                            }
+                            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                                player_gone = true;
+                                false
                             }
                         }
-                        Reassembled::NeedKeyFrame { lost_frames } => {
-                            lost += lost_frames as u64;
-                            tracing::warn!("lost {lost_frames} frame(s), waiting for IDR");
-                        }
                     }
+                    Reassembled::NeedKeyFrame { lost_frames } => {
+                        lost += lost_frames as u64;
+                        tracing::warn!("lost {lost_frames} frame(s), waiting for IDR");
+                        true
+                    }
+                });
+                if player_gone || writer.is_finished() {
+                    tracing::info!("player closed");
+                    ctl_tx.close("player closed");
+                    break Ok(());
                 }
-                if writer.is_finished() { break Ok(()); }
             }
             msg = ctl_rx.recv() => match msg {
                 Ok(Some(Control::Pong { client_time, .. })) => {
@@ -153,10 +181,12 @@ async fn run(addr: SocketAddr) -> Result<()> {
                 ctl_tx.send(&Control::Ping { seq, client_time: now_us(start) }).await?;
             }
             _ = report.tick() => {
+                let secs = last_report.elapsed().as_secs_f64();
+                last_report = Instant::now();
                 tracing::info!(
                     "{:.1} fps, {:.2} Mbit/s, key {keys}, lost {lost}, player drops {dropped_out}, rtt {rtt_ms:.1} ms",
-                    frames as f64 / 2.0,
-                    bytes as f64 * 8.0 / 2.0 / 1e6,
+                    frames as f64 / secs,
+                    bytes as f64 * 8.0 / secs / 1e6,
                 );
                 (frames, bytes, keys) = (0, 0, 0);
             }

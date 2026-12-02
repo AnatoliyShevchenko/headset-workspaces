@@ -76,8 +76,6 @@ pub struct Capturer {
     /// Two buffers: the compositor fills one while the encoder reads the
     /// other, so capture and encode overlap instead of adding up.
     buffers: Vec<Buffer>,
-    /// Buffers never captured into yet (need full damage once).
-    fresh: Vec<bool>,
     /// Buffer holding the last completed frame.
     current: usize,
     /// Capture in flight: frame object and its buffer.
@@ -122,6 +120,17 @@ impl Buffer {
     fn wl(&self) -> &WlBuffer {
         match self {
             Buffer::DmaBuf { wl, .. } | Buffer::Shm { wl, .. } => wl,
+        }
+    }
+}
+
+impl Drop for Capturer {
+    /// A capture may still be in flight (`begin` without `finish`): cancel
+    /// it and let the compositor see that before the buffers are freed.
+    fn drop(&mut self) {
+        if let Some((frame, _)) = self.pending.take() {
+            frame.destroy();
+            let _ = self.queue.roundtrip(&mut self.state);
         }
     }
 }
@@ -200,7 +209,6 @@ impl Capturer {
             state,
             session,
             buffers,
-            fresh: vec![true; BUFFERS],
             current: 0,
             pending: None,
         })
@@ -268,10 +276,11 @@ impl Capturer {
         let qh = self.queue.handle();
         let frame = self.session.create_frame(&qh, ());
         frame.attach_buffer(self.buffers[idx].wl());
-        if std::mem::replace(&mut self.fresh[idx], false) {
-            let c = &self.state.constraints;
-            frame.damage_buffer(0, 0, c.width as i32, c.height as i32);
-        }
+        // Always the whole buffer: with two buffers alternating, each one
+        // misses the other's changes, so partial damage could leave stale
+        // regions. Copying the full frame on the GPU is cheap.
+        let c = &self.state.constraints;
+        frame.damage_buffer(0, 0, c.width as i32, c.height as i32);
         self.state.frame = FrameState::default();
         frame.capture();
         let _ = self.queue.flush();

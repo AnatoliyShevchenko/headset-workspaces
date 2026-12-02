@@ -97,9 +97,17 @@ struct Partial {
 /// (a frame that can't be completed because a newer one finished) means
 /// loss → resync on the next key frame.
 pub struct Reassembler {
-    partial: BTreeMap<u32, Partial>,
-    /// Last frame handed out (or skipped).
-    last_delivered: Option<u32>,
+    /// Keyed by extended (wrap-free) frame id.
+    partial: BTreeMap<u64, Partial>,
+    /// Newest extended id seen; reference for unwrapping 32-bit ids.
+    newest: Option<u64>,
+    /// Everything at or below this was delivered or given up on; late
+    /// packets for it are ignored instead of reopening the frame. Equals
+    /// `last_delivered` except after giving a frame up, when it runs ahead.
+    /// Extended ids start at 2^32, so 0 filters nothing.
+    floor: u64,
+    /// Last frame handed out, for counting lost frames.
+    last_delivered: Option<u64>,
     waiting_for_key: bool,
 }
 
@@ -108,6 +116,8 @@ impl Default for Reassembler {
         // Until the first key frame nothing is decodable.
         Self {
             partial: BTreeMap::new(),
+            newest: None,
+            floor: 0,
             last_delivered: None,
             waiting_for_key: true,
         }
@@ -119,12 +129,41 @@ impl Default for Reassembler {
 const MAX_PENDING: usize = 3;
 
 impl Reassembler {
+    /// Maps a 32-bit wrapping frame id onto a monotonic u64 (serial-number
+    /// arithmetic: ids within ±2^31 of the newest one are ordered correctly).
+    fn extend(&mut self, id: u32) -> u64 {
+        let ext = match self.newest {
+            // Start high enough that slightly older ids don't underflow.
+            None => (1u64 << 32) + id as u64,
+            Some(n) => (n as i64 + id.wrapping_sub(n as u32) as i32 as i64) as u64,
+        };
+        if self.newest.is_none_or(|n| ext > n) {
+            self.newest = Some(ext);
+        }
+        ext
+    }
+
+    /// Like [`push_with`](Self::push_with), collecting every event and
+    /// accepting every frame.
     pub fn push(&mut self, p: VideoPacket) -> Vec<Reassembled> {
         let mut out = Vec::new();
-        if self.last_delivered.is_some_and(|last| p.frame_id <= last) {
-            return out; // late duplicate or already skipped
+        self.push_with(p, |e| {
+            out.push(e);
+            true
+        });
+        out
+    }
+
+    /// Feeds one packet and hands complete frames / loss events to `sink` in
+    /// order. `sink` returns whether it accepted a `Frame`; a refused frame
+    /// (e.g. the player's queue was full) breaks the reference chain exactly
+    /// like a network loss, so later P-frames are held back until a key frame.
+    pub fn push_with(&mut self, p: VideoPacket, mut sink: impl FnMut(Reassembled) -> bool) {
+        let id = self.extend(p.frame_id);
+        if id <= self.floor {
+            return; // late duplicate, or a frame already given up on
         }
-        let entry = self.partial.entry(p.frame_id).or_insert_with(|| Partial {
+        let entry = self.partial.entry(id).or_insert_with(|| Partial {
             timestamp: p.timestamp,
             key: p.key,
             parts: vec![None; p.data_count as usize],
@@ -145,20 +184,26 @@ impl Reassembler {
                 let f = self.partial.remove(&id).unwrap();
                 let gap = self.last_delivered.map_or(0, |last| id - last - 1);
                 self.last_delivered = Some(id);
+                self.floor = id;
                 if gap > 0 {
                     self.waiting_for_key = true;
-                    out.push(Reassembled::NeedKeyFrame { lost_frames: gap });
+                    sink(Reassembled::NeedKeyFrame {
+                        lost_frames: gap as u32,
+                    });
                 }
                 if f.key {
                     self.waiting_for_key = false;
                 }
                 if !self.waiting_for_key {
-                    out.push(Reassembled::Frame(Frame {
-                        frame_id: id,
+                    let frame = Frame {
+                        frame_id: id as u32,
                         timestamp: f.timestamp,
                         key: f.key,
                         data: f.parts.into_iter().flatten().flatten().collect(),
-                    }));
+                    };
+                    if !sink(Reassembled::Frame(frame)) {
+                        self.waiting_for_key = true;
+                    }
                 }
                 continue;
             }
@@ -169,23 +214,17 @@ impl Reassembler {
                 .any(|f| f.key && f.received as usize == f.parts.len());
             if self.partial.len() > MAX_PENDING || newer_key_done {
                 self.partial.remove(&id);
+                self.floor = id;
                 // The gap is reported when the next frame is delivered.
                 continue;
             }
             break;
         }
-        out
     }
 
     /// True until a key frame has been received after a loss (or at start).
     pub fn waiting_for_key(&self) -> bool {
         self.waiting_for_key
-    }
-
-    /// The consumer dropped a delivered frame (e.g. its queue was full):
-    /// later P-frames are undecodable, so wait for the next key frame.
-    pub fn resync(&mut self) {
-        self.waiting_for_key = true;
     }
 }
 
@@ -323,5 +362,71 @@ mod tests {
             ),
             vec![6]
         );
+    }
+
+    #[test]
+    fn straggler_of_dropped_frame_does_not_block() {
+        let mut r = Reassembler::default();
+        let mut delivered = Vec::new();
+        for p in frame_packets(0, true, 100) {
+            delivered.extend(frames(r.push(p)));
+        }
+        // frame 1 loses a packet; frames 2..=5 arrive → frame 1 is given up
+        let mut f1 = frame_packets(1, false, 3000);
+        let straggler = f1.remove(1);
+        for p in f1 {
+            delivered.extend(frames(r.push(p)));
+        }
+        for id in 2..=5 {
+            for p in frame_packets(id, false, 100) {
+                delivered.extend(frames(r.push(p)));
+            }
+        }
+        // the late packet of frame 1 must be ignored…
+        delivered.extend(frames(r.push(straggler)));
+        assert!(r.partial.is_empty(), "straggler reopened frame 1");
+        // …and the next key frame is delivered right away
+        for p in frame_packets(6, true, 100) {
+            delivered.extend(frames(r.push(p)));
+        }
+        assert_eq!(delivered, vec![0, 6]);
+    }
+
+    #[test]
+    fn frame_id_wraps() {
+        let mut r = Reassembler::default();
+        let mut delivered = Vec::new();
+        for (i, id) in [u32::MAX - 1, u32::MAX, 0, 1].into_iter().enumerate() {
+            for p in frame_packets(id, i == 0, 100) {
+                delivered.extend(frames(r.push(p)));
+            }
+        }
+        assert_eq!(delivered, vec![u32::MAX - 1, u32::MAX, 0, 1]);
+    }
+
+    #[test]
+    fn refused_frame_holds_back_until_key() {
+        let mut r = Reassembler::default();
+        let mut accepted = Vec::new();
+        let feed = |r: &mut Reassembler, id: u32, key: bool, accept: bool, acc: &mut Vec<u32>| {
+            for p in frame_packets(id, key, 100) {
+                r.push_with(p, |e| match e {
+                    Reassembled::Frame(f) if accept => {
+                        acc.push(f.frame_id);
+                        true
+                    }
+                    Reassembled::Frame(_) => false,
+                    _ => true,
+                });
+            }
+        };
+        feed(&mut r, 0, true, true, &mut accepted);
+        feed(&mut r, 1, false, false, &mut accepted); // consumer refuses
+        feed(&mut r, 2, false, true, &mut accepted); // held back
+        assert!(r.waiting_for_key());
+        feed(&mut r, 3, true, true, &mut accepted); // key frame resyncs
+        feed(&mut r, 4, false, true, &mut accepted);
+        assert_eq!(accepted, vec![0, 3, 4]);
+        assert!(!r.waiting_for_key());
     }
 }
