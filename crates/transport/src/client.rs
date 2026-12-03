@@ -1,0 +1,194 @@
+//! Video client loop shared by the desktop and Quest clients: handshake,
+//! reassembly, IDR requests after loss, RTT pings, periodic stats. Only
+//! where frames go (a pipe, MediaCodec) differs, so that's the `sink`.
+
+use std::net::{SocketAddr, ToSocketAddrs};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use headset_workspaces_protocol::video::{Frame, Reassembled, Reassembler};
+use headset_workspaces_protocol::{
+    Capabilities, Control, DEFAULT_PORT, Media, MonitorId, MonitorInfo, PROTOCOL_VERSION,
+};
+
+/// Don't ask for IDRs more often than this; one IDR fixes everything.
+const RECOVERY_THROTTLE: Duration = Duration::from_millis(250);
+const REPORT_EVERY: Duration = Duration::from_secs(2);
+
+/// What the sink did with a frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Delivery {
+    Accepted,
+    /// Couldn't take it now (queue full): dropped, resync on the next IDR.
+    Busy,
+    /// The consumer is gone: end the session.
+    Closed,
+}
+
+pub struct ClientConfig {
+    pub server: SocketAddr,
+    pub token: String,
+    pub capabilities: Capabilities,
+}
+
+/// `1.2.3.4`, `1.2.3.4:5`, `::1`, `[::1]:5`, `host`, `host:5`.
+pub fn resolve(target: &str) -> Result<SocketAddr> {
+    if let Ok(addr) = target.parse::<SocketAddr>() {
+        return Ok(addr);
+    }
+    if let Ok(ip) = target.parse::<std::net::IpAddr>() {
+        return Ok(SocketAddr::new(ip, DEFAULT_PORT));
+    }
+    let with_port = if target.contains(':') {
+        target.to_owned()
+    } else {
+        format!("{target}:{DEFAULT_PORT}")
+    };
+    with_port
+        .to_socket_addrs()?
+        .next()
+        .with_context(|| format!("can't resolve {target}"))
+}
+
+/// Runs one session until the server or the sink ends it.
+/// `on_layout` gets the server's monitor list (sizes decide the decoder
+/// and surface setup); `sink` gets every complete, decodable frame.
+pub async fn run_client(
+    cfg: ClientConfig,
+    mut on_layout: impl FnMut(&[MonitorInfo]),
+    mut sink: impl FnMut(Frame) -> Delivery,
+) -> Result<()> {
+    let start = Instant::now();
+    let now_us = || start.elapsed().as_micros() as u64;
+    let session = crate::connect(cfg.server).await?;
+    let (media, mut ctl_tx, mut ctl_rx) = session.split();
+
+    ctl_tx
+        .send(&Control::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            token: cfg.token,
+            capabilities: cfg.capabilities,
+        })
+        .await?;
+    match ctl_rx.recv().await? {
+        Some(Control::Welcome { .. }) => tracing::info!("connected to {}", cfg.server),
+        Some(Control::Reject { reason }) => bail!("server rejected us: {reason}"),
+        other => bail!("unexpected reply {other:?}"),
+    }
+
+    let mut reasm = Reassembler::default();
+    let mut last_recovery: Option<Instant> = None;
+    let mut ping = tokio::time::interval(Duration::from_secs(1));
+    let mut report =
+        tokio::time::interval_at(tokio::time::Instant::now() + REPORT_EVERY, REPORT_EVERY);
+    let mut stats = Stats::default();
+    let mut seq = 0u32;
+
+    loop {
+        // At start (or after loss) keep asking until a key frame shows up.
+        if reasm.waiting_for_key() && last_recovery.is_none_or(|t| t.elapsed() >= RECOVERY_THROTTLE)
+        {
+            last_recovery = Some(Instant::now());
+            ctl_tx
+                .send(&Control::RecoveryRequest {
+                    monitor_id: MonitorId(0),
+                })
+                .await?;
+        }
+        tokio::select! {
+            m = media.recv() => {
+                let Media::Video(p) = m? else { continue };
+                let mut closed = false;
+                reasm.push_with(p, |ev| match ev {
+                    Reassembled::Frame(f) => {
+                        let (len, key) = (f.data.len() as u64, f.key);
+                        match sink(f) {
+                            Delivery::Accepted => {
+                                stats.frames += 1;
+                                stats.bytes += len;
+                                stats.keys += key as u64;
+                                true
+                            }
+                            Delivery::Busy => {
+                                stats.sink_drops += 1;
+                                false
+                            }
+                            Delivery::Closed => {
+                                closed = true;
+                                false
+                            }
+                        }
+                    }
+                    Reassembled::NeedKeyFrame { lost_frames } => {
+                        stats.lost += lost_frames as u64;
+                        tracing::warn!("lost {lost_frames} frame(s), waiting for IDR");
+                        true
+                    }
+                });
+                if closed {
+                    tracing::info!("frame consumer closed");
+                    ctl_tx.close("consumer closed");
+                    return Ok(());
+                }
+            }
+            msg = ctl_rx.recv() => match msg? {
+                Some(Control::Pong { client_time, .. }) => {
+                    stats.rtt_ms = (now_us() - client_time) as f64 / 1e3;
+                }
+                Some(Control::Layout { monitors }) => {
+                    tracing::info!("layout: {monitors:?}");
+                    on_layout(&monitors);
+                }
+                Some(other) => tracing::debug!("ignoring {other:?}"),
+                None => return Ok(()),
+            },
+            _ = ping.tick() => {
+                seq += 1;
+                ctl_tx.send(&Control::Ping { seq, client_time: now_us() }).await?;
+            }
+            _ = report.tick() => stats.report(),
+        }
+    }
+}
+
+struct Stats {
+    since: Instant,
+    frames: u64,
+    bytes: u64,
+    keys: u64,
+    /// Cumulative.
+    lost: u64,
+    /// Cumulative.
+    sink_drops: u64,
+    rtt_ms: f64,
+}
+
+impl Default for Stats {
+    fn default() -> Self {
+        Self {
+            since: Instant::now(),
+            frames: 0,
+            bytes: 0,
+            keys: 0,
+            lost: 0,
+            sink_drops: 0,
+            rtt_ms: f64::NAN,
+        }
+    }
+}
+
+impl Stats {
+    fn report(&mut self) {
+        let secs = self.since.elapsed().as_secs_f64();
+        tracing::info!(
+            "{:.1} fps, {:.2} Mbit/s, key {}, lost {}, consumer drops {}, rtt {:.1} ms",
+            self.frames as f64 / secs,
+            self.bytes as f64 * 8.0 / secs / 1e6,
+            self.keys,
+            self.lost,
+            self.sink_drops,
+            self.rtt_ms,
+        );
+        (self.since, self.frames, self.bytes, self.keys) = (Instant::now(), 0, 0, 0);
+    }
+}

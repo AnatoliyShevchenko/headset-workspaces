@@ -16,6 +16,8 @@ use headset_workspaces_protocol::{ALPN, Control, Media, decode, encode};
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 
+pub mod client;
+
 /// Heartbeat: a silent peer is declared gone after this (TZ §4.2).
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 const KEEP_ALIVE: Duration = Duration::from_secs(1);

@@ -1,0 +1,92 @@
+//! Client config: `key=value` lines in
+//! `/sdcard/Android/data/dev.headsetworkspaces.quest/files/config`
+//! (`adb push`). Read once at start.
+//!
+//! ```text
+//! server=192.168.1.134        # HOST[:PORT]; without it a test pattern is shown
+//! token=…                     # `headset-workspaces-server token`
+//! filter=ss-quality           # none | ss | ss-quality | sharp | sharp-quality | auto, comma-separated
+//! width=1.6                   # monitor width, metres
+//! distance=1.5                # distance from the user, metres
+//! ```
+
+use std::path::Path;
+
+use anyhow::{Context, Result, bail};
+use log::warn;
+use openxr::sys::CompositionLayerSettingsFlagsFB as Flags;
+
+pub struct Server {
+    pub address: String,
+    pub token: String,
+}
+
+pub struct Config {
+    pub server: Option<Server>,
+    /// `XR_FB_composition_layer_settings` for the monitor quads: how the
+    /// compositor filters them when scaling to the display.
+    pub filter: Flags,
+    /// Monitor quad width and distance, metres.
+    pub width: f32,
+    pub distance: f32,
+}
+
+/// Smooths the pixel grid of a 1080p panel at ~1.5 m (user feedback, M2).
+const DEFAULT_FILTER: &str = "ss-quality";
+
+impl Config {
+    pub fn load(dir: &Path) -> Result<Self> {
+        let path = dir.join("config");
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+        };
+        let (mut address, mut token, mut filter) = (None, None, DEFAULT_FILTER.to_owned());
+        // ≈ 27" monitor at arm's length.
+        let (mut width, mut distance) = (1.6f32, 1.5f32);
+        for line in text
+            .lines()
+            .map(|l| l.split('#').next().unwrap_or("").trim())
+            .filter(|l| !l.is_empty())
+        {
+            match line.split_once('=').map(|(k, v)| (k.trim(), v.trim())) {
+                Some(("server", v)) => address = Some(v.to_owned()),
+                Some(("token", v)) => token = Some(v.to_owned()),
+                Some(("filter", v)) => filter = v.to_owned(),
+                Some(("width", v)) => width = v.parse().context("width= metres")?,
+                Some(("distance", v)) => distance = v.parse().context("distance= metres")?,
+                _ => warn!("config: ignoring line {line:?}"),
+            }
+        }
+        let server = match (address, token) {
+            (Some(address), Some(token)) => Some(Server { address, token }),
+            (None, None) => None,
+            _ => bail!("config needs both server= and token="),
+        };
+        Ok(Self {
+            server,
+            filter: parse_filter(&filter)?,
+            width,
+            distance,
+        })
+    }
+}
+
+fn parse_filter(s: &str) -> Result<Flags> {
+    let mut flags = Flags::EMPTY;
+    for part in s.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        flags |= match part {
+            "none" => Flags::EMPTY,
+            "ss" => Flags::NORMAL_SUPER_SAMPLING,
+            "ss-quality" => Flags::QUALITY_SUPER_SAMPLING,
+            "sharp" => Flags::NORMAL_SHARPENING,
+            "sharp-quality" => Flags::QUALITY_SHARPENING,
+            "auto" => Flags::AUTO_LAYER_FILTER,
+            other => {
+                bail!("unknown filter {other:?} (none, ss, ss-quality, sharp, sharp-quality, auto)")
+            }
+        };
+    }
+    Ok(flags)
+}

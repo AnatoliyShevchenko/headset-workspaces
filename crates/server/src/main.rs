@@ -36,7 +36,7 @@ fn main() -> Result<()> {
                  headset-workspaces-server capture <output> [--frames N] [--shm] [--dump FILE.ppm]\n  \
                  headset-workspaces-server encode <output> [--frames N] [--fps N] [--bitrate KBPS] [--rc cbr|vbr|qvbr] [--quality Q] [--out FILE.hevc] [--dump LAST.ppm]\n  \
                  headset-workspaces-server view [--mode WxH@FPS] [--bitrate KBPS]   (HEVC to stdout; pipe into mpv)\n  \
-                 headset-workspaces-server serve [--listen ADDR:PORT] [--mode WxH@FPS] [--bitrate KBPS] [--quality Q]\n  \
+                 headset-workspaces-server serve [--listen ADDR:PORT] [--mode WxH@FPS] [--bitrate KBPS] [--quality Q] [--scale S]\n  \
                  headset-workspaces-server token   (print the pairing token clients must send)"
             );
             std::process::exit(2);
@@ -362,7 +362,7 @@ fn view_cmd(args: Vec<String>) -> Result<()> {
         .map(|o| o.position.x + o.logical_size().0)
         .max()
         .unwrap_or(0);
-    let name = backend.create_virtual_output(mode, Position { x: right, y: 0 })?;
+    let name = backend.create_virtual_output(mode, Position { x: right, y: 0 }, 1.0)?;
     eprintln!(
         "created {} {}x{}@{fps} at {right},0",
         name.0, mode.width, mode.height
@@ -470,6 +470,7 @@ fn serve_cmd(args: Vec<String>) -> Result<()> {
         format!("0.0.0.0:{}", headset_workspaces_protocol::DEFAULT_PORT).parse()?;
     let mut cfg = pipeline::PipelineConfig {
         mode: parse_mode("1920x1080@60")?,
+        scale: 1.0,
         peak_kbps: 20_000,
         quality: DEFAULT_QVBR_QUALITY,
     };
@@ -479,6 +480,7 @@ fn serve_cmd(args: Vec<String>) -> Result<()> {
             "--mode" => cfg.mode = parse_mode(&it.next().context("--mode WxH@FPS")?)?,
             "--bitrate" => cfg.peak_kbps = it.next().context("--bitrate KBPS")?.parse()?,
             "--quality" => cfg.quality = it.next().context("--quality Q")?.parse()?,
+            "--scale" => cfg.scale = it.next().context("--scale S")?.parse()?,
             other => anyhow::bail!("unknown argument {other}"),
         }
     }

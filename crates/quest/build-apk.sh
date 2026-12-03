@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# Builds, packages and (with --install) installs the Quest client APK.
+# No Gradle: cargo-ndk → aapt2 link → add .so files → zipalign → apksigner.
+#
+#   crates/quest/build-apk.sh [--debug] [--install] [--run]
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+QUEST="$ROOT/crates/quest"
+SDK="${ANDROID_HOME:-$HOME/Android/Sdk}"
+export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-$(ls -d "$SDK"/ndk/* | sort -V | head -1)}"
+BT="$(ls -d "$SDK"/build-tools/* | sort -V | tail -1)"
+PLATFORM_JAR="$(ls "$SDK"/platforms/android-*/android.jar | sort -V | tail -1)"
+PACKAGE=dev.headsetworkspaces.quest
+
+# Khronos OpenXR loader for Android (Maven Central), verified by SHA-1.
+LOADER_VER=1.1.65
+LOADER_SHA1=b81c1049f63302428fbf473d1b310de51c32b969
+
+PROFILE=release; INSTALL=0; RUN=0
+for a in "$@"; do
+  case "$a" in
+    --debug) PROFILE=debug ;;
+    --install) INSTALL=1 ;;
+    --run) INSTALL=1; RUN=1 ;;
+    *) echo "unknown option $a" >&2; exit 2 ;;
+  esac
+done
+
+OUT="$ROOT/target/apk"
+mkdir -p "$OUT"
+
+loader="$OUT/openxr_loader-$LOADER_VER/libopenxr_loader.so"
+if [[ ! -f "$loader" ]]; then
+  echo "fetching OpenXR loader $LOADER_VER"
+  aar="$OUT/openxr_loader_for_android-$LOADER_VER.aar"
+  curl -sfL -o "$aar" \
+    "https://repo1.maven.org/maven2/org/khronos/openxr/openxr_loader_for_android/$LOADER_VER/openxr_loader_for_android-$LOADER_VER.aar"
+  echo "$LOADER_SHA1  $aar" | sha1sum -c --quiet
+  mkdir -p "$(dirname "$loader")"
+  unzip -p "$aar" jni/arm64-v8a/libopenxr_loader.so > "$loader"
+fi
+
+cargo_flags=(-p headset-workspaces-quest)
+[[ $PROFILE == release ]] && cargo_flags+=(--release)
+(cd "$ROOT" && cargo ndk -t arm64-v8a -P 32 build "${cargo_flags[@]}")
+
+stage="$OUT/stage"
+rm -rf "$stage" && mkdir -p "$stage/lib/arm64-v8a"
+cp "$ROOT/target/aarch64-linux-android/$PROFILE/libheadset_workspaces_quest.so" "$stage/lib/arm64-v8a/"
+cp "$loader" "$stage/lib/arm64-v8a/"
+
+"$BT/aapt2" link -o "$OUT/unaligned.apk" --manifest "$QUEST/android/AndroidManifest.xml" -I "$PLATFORM_JAR"
+(cd "$stage" && zip -q -r -0 "$OUT/unaligned.apk" lib)   # stored: loaded in place
+"$BT/zipalign" -f -p 16 "$OUT/unaligned.apk" "$OUT/aligned.apk"
+
+keystore="$HOME/.android/debug.keystore"
+if [[ ! -f "$keystore" ]]; then
+  mkdir -p "$(dirname "$keystore")"
+  keytool -genkeypair -keystore "$keystore" -storepass android -keypass android \
+    -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 \
+    -dname "CN=Android Debug,O=Android,C=US" >/dev/null
+fi
+apk="$OUT/headset-workspaces-quest.apk"
+"$BT/apksigner" sign --ks "$keystore" --ks-pass pass:android --out "$apk" "$OUT/aligned.apk"
+echo "built $apk ($(du -h "$apk" | cut -f1))"
+
+if (( INSTALL )); then
+  adb install -r "$apk"
+fi
+if (( RUN )); then
+  adb shell am force-stop "$PACKAGE"
+  adb shell am start -n "$PACKAGE/android.app.NativeActivity"
+fi

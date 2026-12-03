@@ -94,9 +94,22 @@ pub trait CompositorBackend {
     fn outputs(&self) -> Result<Vec<OutputInfo>>;
     fn set_output_enabled(&mut self, name: &OutputName, enabled: bool) -> Result<()>;
 
-    fn create_virtual_output(&mut self, mode: Mode, pos: Position) -> Result<OutputName>;
+    /// `scale`: compositor scale factor (e.g. 1.33 for a 1440p stream that
+    /// lays out like 1080p, just sharper).
+    fn create_virtual_output(
+        &mut self,
+        mode: Mode,
+        pos: Position,
+        scale: f64,
+    ) -> Result<OutputName>;
     fn remove_virtual_output(&mut self, name: &OutputName) -> Result<()>;
-    fn configure_output(&mut self, name: &OutputName, mode: Mode, pos: Position) -> Result<()>;
+    fn configure_output(
+        &mut self,
+        name: &OutputName,
+        mode: Mode,
+        pos: Position,
+        scale: f64,
+    ) -> Result<()>;
 
     fn workspaces(&self) -> Result<Vec<WorkspaceInfo>>;
     fn move_workspace(&mut self, ws: WorkspaceId, output: &OutputName) -> Result<()>;

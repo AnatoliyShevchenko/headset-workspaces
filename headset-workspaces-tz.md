@@ -424,7 +424,12 @@ headset-workspaces/
 - [ ] Чёткость цветного текста при 4:2:0 на реальном коде с подсветкой синтаксиса.
 - [ ] Качество Wi-Fi ноутбука с закрытой крышкой.
 - [ ] Как работает `VoiceCommunication` (эхоподавление) на Quest.
-- [ ] Можно ли отдавать в OpenXR только quad-слои без projection-слоя (для чёрного окружения; ожидается, что да).
+- [x] Можно ли отдавать в OpenXR только quad-слои без projection-слоя — да (Quest 3, runtime Oculus 210.137): чёрная пустота + quad.
+- [x] **M2, шаг 1:** APK без Gradle (`crates/quest/build-apk.sh`: cargo-ndk → aapt2 → zipalign → apksigner, Khronos OpenXR loader 1.1.65 с Maven Central по SHA-1), OpenXR + EGL (GLES только для привязки сессии), quad-слой на `XR_KHR_android_surface_swapchain`, тестовая картинка через `ANativeWindow`. `adb` по Wi-Fi, скриншоты через `metacam` (`am startservice -n com.oculus.metacam/.capture.CaptureService -a TAKE_SCREENSHOT`).
+- [x] **Surface-swapchain на runtime Meta принимается только с нулями**: `format`, `usageFlags`, `sampleCount`, `faceCount`, `arraySize`, `mipCount` = 0 (любое другое значение → `ERROR_VALIDATION_FAILURE`, «info format validation failure»).
+- [x] Картинка из Surface показывается **перевёрнутой по вертикали** (и CPU-запись, и MediaCodec) → исправлено на клиенте флагом `VERTICAL_FLIP` из `XR_FB_composition_layer_image_layout` в `next` quad-слоя (переворот при композиции, без работы на GPU и без изменений на сервере).
+- [x] **Сквозной тракт M2 работает**: сервер на десктопе → Wi-Fi → Quest 3, `transport::client` (общий с десктопным клиентом) → MediaCodec HEVC low-latency прямо в Surface слоя. 60 fps, RTT 3–8 мс, декодер отстаёт на 1 кадр; потеря по Wi-Fi восстанавливается через IDR. Конфиг клиента: `server=` и `token=` в `/sdcard/Android/data/dev.headsetworkspaces.quest/files/config` (`adb push`).
+- [ ] M2, критерий «текст читается» — оценить в шлеме; перецентровка (recenter) ещё не сделана (панель привязана к положению шлема при запуске).
 - [ ] (Для раздела 11) Какие клавиши кроме Super перехватывает Quest.
 - [ ] (Для M9) Поддерживает ли COSMIC `ext-image-copy-capture`, виртуальные выходы и перенос workspace'ов, и через какие интерфейсы.
 - [ ] (Для M9) Статус протокола `ext-transient-output`: принят ли, кто реализовал.

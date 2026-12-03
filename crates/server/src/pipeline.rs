@@ -17,6 +17,8 @@ use crate::{cleanup, keepalive::KeepAlive};
 #[derive(Debug, Clone)]
 pub struct PipelineConfig {
     pub mode: Mode,
+    /// Hyprland scale of the headless output.
+    pub scale: f64,
     pub peak_kbps: u32,
     pub quality: u32,
 }
@@ -106,7 +108,7 @@ fn run(
         .max()
         .unwrap_or(0);
     let position = Position { x, y: 0 };
-    let output = backend.create_virtual_output(cfg.mode, position)?;
+    let output = backend.create_virtual_output(cfg.mode, position, cfg.scale)?;
     cleanup::track(&output);
     let result = stream(&cfg, &output, position, stop, force_idr, tx, ready);
     cleanup::remove(&output);

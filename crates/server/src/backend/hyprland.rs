@@ -254,7 +254,12 @@ impl CompositorBackend for HyprlandBackend {
         }
     }
 
-    fn create_virtual_output(&mut self, mode: Mode, pos: Position) -> Result<OutputName> {
+    fn create_virtual_output(
+        &mut self,
+        mode: Mode,
+        pos: Position,
+        scale: f64,
+    ) -> Result<OutputName> {
         let before: HashSet<String> = self.monitors()?.into_iter().map(|m| m.name).collect();
         self.command("output create headless")?;
         let name = self
@@ -264,7 +269,7 @@ impl CompositorBackend for HyprlandBackend {
             .find(|n| !before.contains(n))
             .context("headless output was not created")?;
         let name = OutputName(name);
-        self.configure_output(&name, mode, pos)?;
+        self.configure_output(&name, mode, pos, scale)?;
         Ok(name)
     }
 
@@ -275,15 +280,14 @@ impl CompositorBackend for HyprlandBackend {
         self.command(&format!("output remove {}", name.0))
     }
 
-    fn configure_output(&mut self, name: &OutputName, mode: Mode, pos: Position) -> Result<()> {
-        self.eval(
-            &MonitorRule {
-                mode,
-                pos,
-                scale: 1.0,
-            }
-            .to_lua(&name.0),
-        )
+    fn configure_output(
+        &mut self,
+        name: &OutputName,
+        mode: Mode,
+        pos: Position,
+        scale: f64,
+    ) -> Result<()> {
+        self.eval(&MonitorRule { mode, pos, scale }.to_lua(&name.0))
     }
 
     fn workspaces(&self) -> Result<Vec<WorkspaceInfo>> {

@@ -8,4 +8,19 @@ license.workspace = true
 [lib]
 crate-type = ["cdylib", "rlib"]
 
-[dependencies]
+# Everything is Android-only; on the host the crate is empty so the
+# workspace still builds there.
+[target.'cfg(target_os = "android")'.dependencies]
+headset-workspaces-protocol.workspace = true
+headset-workspaces-transport.workspace = true
+anyhow.workspace = true
+# transport logs via `tracing`; the "log" feature forwards it to logcat
+tracing = { workspace = true, features = ["log"] }
+tokio = { version = "1", features = ["rt", "time"] }
+android-activity = { version = "0.6.1", features = ["native-activity"] }
+android_logger = "0.15.1"
+jni-sys = "0.3.1"
+khronos-egl = { version = "6.0.0", features = ["dynamic"] }
+log = "0.4.35"
+ndk = { version = "0.9.0", features = ["api-level-32", "media"] }
+openxr = { version = "0.22.0", features = ["loaded"] }
