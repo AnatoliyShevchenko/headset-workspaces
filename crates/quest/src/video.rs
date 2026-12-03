@@ -1,9 +1,10 @@
 //! Network → MediaCodec → the quad layer's Surface (TZ §7.2). Decoded
 //! frames go straight to the system compositor; we never touch pixels.
 
-use std::sync::Arc;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -25,19 +26,39 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 /// static screen), so a second without frames means the stream is gone.
 const STALE_AFTER: Duration = Duration::from_secs(1);
 
-/// The network side starts right away; a decoder is attached once the main
-/// thread has a Surface of the size the server announced (`Layout`), and
-/// replaced when that size changes. Stops its threads on drop.
+/// VR monitors this client can show (the server may allow fewer).
+pub const MAX_MONITORS: u8 = 3;
+
+/// The network side starts right away; a decoder per VR monitor is attached
+/// once the main thread has a Surface of the size the server announced
+/// (`Layout`), replaced when that size changes, detached when the monitor
+/// goes. Stops its threads on drop.
 pub struct Video {
     stop: Arc<AtomicBool>,
     network: Option<JoinHandle<()>>,
-    decoder: Option<Decoder>,
-    /// Frame queue while no decoder owns it.
-    frames: Option<Receiver<Frame>>,
-    layout: Receiver<MonitorInfo>,
+    decoders: HashMap<MonitorId, Decoder>,
+    /// Where the network thread sends each monitor's frames.
+    routes: Routes,
+    layout: Receiver<Vec<MonitorInfo>>,
     commands: UnboundedSender<Control>,
-    /// When the decoder last put a frame on screen.
+}
+
+type Routes = Arc<Mutex<HashMap<MonitorId, SyncSender<Frame>>>>;
+
+/// A decoder thread; joining it hands its frame queue back.
+struct Decoder {
+    stop: Arc<AtomicBool>,
+    thread: JoinHandle<Receiver<Frame>>,
     last_frame: Arc<LastFrame>,
+}
+
+impl Decoder {
+    fn stop(self) -> Result<Receiver<Frame>> {
+        self.stop.store(true, Ordering::SeqCst);
+        self.thread
+            .join()
+            .map_err(|_| anyhow::anyhow!("decoder thread panicked"))
+    }
 }
 
 /// Time of the last rendered frame, shared with the decoder thread.
@@ -48,6 +69,13 @@ struct LastFrame {
 }
 
 impl LastFrame {
+    fn new() -> Self {
+        Self {
+            epoch: Instant::now(),
+            ms: AtomicU64::new(0),
+        }
+    }
+
     fn mark(&self) {
         self.ms.store(
             self.epoch.elapsed().as_millis().max(1) as u64,
@@ -67,18 +95,11 @@ impl LastFrame {
     }
 }
 
-/// A decoder thread; joining it hands the frame queue back.
-struct Decoder {
-    stop: Arc<AtomicBool>,
-    thread: JoinHandle<Receiver<Frame>>,
-}
-
 impl Drop for Video {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
-        if let Some(d) = self.decoder.take() {
-            d.stop.store(true, Ordering::SeqCst);
-            let _ = d.thread.join();
+        for (_, d) in self.decoders.drain() {
+            let _ = d.stop();
         }
         if let Some(n) = self.network.take() {
             let _ = n.join();
@@ -89,48 +110,49 @@ impl Drop for Video {
 impl Video {
     pub fn start(cfg: Server) -> Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
-        // A few frames of slack; if the decoder falls behind (or isn't there
-        // yet), the client drops and resyncs on an IDR instead of building
-        // latency (TZ §6).
-        let (tx, frames) = sync_channel::<Frame>(4);
-        let (layout_tx, layout) = sync_channel::<MonitorInfo>(4);
+        let routes: Routes = Arc::default();
+        let (layout_tx, layout) = sync_channel::<Vec<MonitorInfo>>(8);
         let (commands, outgoing) = unbounded_channel();
         let network = {
-            let stop = stop.clone();
+            let (stop, routes) = (stop.clone(), routes.clone());
             std::thread::Builder::new()
                 .name("network".into())
-                .spawn(move || network_loop(cfg, tx, layout_tx, outgoing, &stop))?
+                .spawn(move || network_loop(cfg, routes, layout_tx, outgoing, &stop))?
         };
         Ok(Self {
             stop,
             network: Some(network),
-            decoder: None,
-            frames: Some(frames),
+            decoders: HashMap::new(),
+            routes,
             layout,
             commands,
-            last_frame: Arc::new(LastFrame {
-                epoch: Instant::now(),
-                ms: AtomicU64::new(0),
-            }),
         })
     }
 
-    /// Frames are arriving. False before the first frame and once none has
-    /// been shown for a second (server gone, network down): the Surface
-    /// would otherwise keep showing the last frame as if all were fine.
-    pub fn is_live(&self) -> bool {
-        self.last_frame.age().is_some_and(|age| age < STALE_AFTER)
-    }
-
-    /// VR-1 as the server last described it (latest wins).
-    pub fn layout(&self) -> Option<MonitorInfo> {
+    /// The server's VR monitors as last described (latest wins).
+    pub fn layout(&self) -> Option<Vec<MonitorInfo>> {
         self.layout.try_iter().last()
     }
 
-    /// Asks the server to switch VR-1's mode; a new `Layout` follows.
-    pub fn set_mode(&self, width: u32, height: u32, refresh_mhz: u32, scale_milli: u32) {
+    /// Frames of this monitor are arriving. False before its first frame and
+    /// once none has been shown for a second (server gone, network down):
+    /// the Surface would otherwise keep a frozen last frame.
+    pub fn is_live(&self, id: MonitorId) -> bool {
+        self.decoders
+            .get(&id)
+            .is_some_and(|d| d.last_frame.age().is_some_and(|age| age < STALE_AFTER))
+    }
+
+    pub fn set_mode(
+        &self,
+        id: MonitorId,
+        width: u32,
+        height: u32,
+        refresh_mhz: u32,
+        scale_milli: u32,
+    ) {
         let _ = self.commands.send(Control::SetMode {
-            monitor_id: MonitorId(0),
+            monitor_id: id,
             width,
             height,
             refresh_mhz,
@@ -138,44 +160,88 @@ impl Video {
         });
     }
 
-    /// (Re)starts decoding into `window` (the swapchain's Surface). A
-    /// previous decoder is stopped first and its frame queue reused.
-    pub fn attach_decoder(&mut self, window: NativeWindow, width: u32, height: u32) -> Result<()> {
-        let rx = match self.decoder.take() {
-            Some(d) => {
-                d.stop.store(true, Ordering::SeqCst);
-                d.thread
-                    .join()
-                    .map_err(|_| anyhow::anyhow!("decoder thread panicked"))?
+    pub fn add_monitor(&self, width: u32, height: u32, refresh_mhz: u32, scale_milli: u32) {
+        let _ = self.commands.send(Control::AddMonitor {
+            width,
+            height,
+            refresh_mhz,
+            scale_milli,
+        });
+    }
+
+    pub fn remove_monitor(&self, id: MonitorId) {
+        let _ = self.commands.send(Control::RemoveMonitor { id });
+    }
+
+    /// (Re)starts decoding monitor `id` into `window` (its swapchain's
+    /// Surface). A previous decoder of that monitor is stopped first and its
+    /// frame queue reused.
+    pub fn attach_decoder(
+        &mut self,
+        id: MonitorId,
+        window: NativeWindow,
+        width: u32,
+        height: u32,
+    ) -> Result<()> {
+        let rx = match self.decoders.remove(&id) {
+            Some(d) => d.stop()?,
+            None => {
+                // A few frames of slack; if the decoder falls behind (or isn't
+                // there yet) the client drops and resyncs on an IDR instead of
+                // building latency (TZ §6).
+                let (tx, rx) = sync_channel::<Frame>(4);
+                self.routes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(id, tx);
+                rx
             }
-            None => self.frames.take().context("no frame queue")?,
         };
         let stop = Arc::new(AtomicBool::new(false));
+        let last_frame = Arc::new(LastFrame::new());
         let thread = {
-            let (stop, global, last) = (stop.clone(), self.stop.clone(), self.last_frame.clone());
+            let (stop, global, last) = (stop.clone(), self.stop.clone(), last_frame.clone());
             std::thread::Builder::new()
-                .name("decoder".into())
+                .name(format!("decoder-VR-{}", id.0 + 1))
                 .spawn(move || {
                     if let Err(e) = decode_loop(&window, width, height, &rx, &stop, &global, &last)
                     {
-                        error!("decoder: {e:#}");
+                        error!("decoder VR-{}: {e:#}", id.0 + 1);
                     }
                     rx
                 })?
         };
-        self.decoder = Some(Decoder { stop, thread });
+        self.decoders.insert(
+            id,
+            Decoder {
+                stop,
+                thread,
+                last_frame,
+            },
+        );
         // The new decoder needs a key frame to start from.
-        let _ = self.commands.send(Control::RecoveryRequest {
-            monitor_id: MonitorId(0),
-        });
+        let _ = self
+            .commands
+            .send(Control::RecoveryRequest { monitor_id: id });
         Ok(())
+    }
+
+    /// Stops monitor `id`'s decoder (the monitor is gone).
+    pub fn detach_decoder(&mut self, id: MonitorId) {
+        self.routes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id);
+        if let Some(d) = self.decoders.remove(&id) {
+            let _ = d.stop();
+        }
     }
 }
 
 fn network_loop(
     cfg: Server,
-    tx: SyncSender<Frame>,
-    layout_tx: SyncSender<MonitorInfo>,
+    routes: Routes,
+    layout_tx: SyncSender<Vec<MonitorInfo>>,
     mut outgoing: UnboundedReceiver<Control>,
     stop: &AtomicBool,
 ) {
@@ -193,24 +259,29 @@ fn network_loop(
                 token: cfg.token.clone(),
                 capabilities: Capabilities {
                     decoders: vec![Codec::Hevc],
-                    max_monitors: 1,
+                    max_monitors: MAX_MONITORS,
                     audio: false,
                     mic: false,
                 },
             };
             let on_layout = |monitors: &[MonitorInfo]| {
-                if let Some(m) = monitors.first() {
-                    let _ = layout_tx.try_send(m.clone());
-                }
+                let _ = layout_tx.try_send(monitors.to_vec());
             };
-            rt.block_on(run_client(client, &mut outgoing, on_layout, |f| {
+            rt.block_on(run_client(client, &mut outgoing, on_layout, |id, f| {
                 if stop.load(Ordering::SeqCst) {
                     return Delivery::Closed;
                 }
-                match tx.try_send(f) {
-                    Ok(()) => Delivery::Accepted,
-                    Err(TrySendError::Full(_)) => Delivery::Busy,
-                    Err(TrySendError::Disconnected(_)) => Delivery::Closed,
+                // No decoder (yet) for this monitor: drop, resync on its IDR.
+                match routes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&id)
+                    .map(|tx| tx.try_send(f))
+                {
+                    Some(Ok(())) => Delivery::Accepted,
+                    Some(Err(TrySendError::Full(_) | TrySendError::Disconnected(_))) | None => {
+                        Delivery::Busy
+                    }
                 }
             }))
         })();

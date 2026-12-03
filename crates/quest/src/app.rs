@@ -6,6 +6,10 @@ use android_activity::{AndroidApp, MainEvent, PollEvent};
 use khronos_egl as egl;
 use log::{error, info, warn};
 use openxr as xr;
+use std::collections::BTreeMap;
+
+use crate::arc::{self, Anchor, Panel};
+use headset_workspaces_protocol::{MonitorId, MonitorInfo};
 use xr::sys::Handle as _;
 
 /// Monitor modes cycled with grip + A/B: (width, height, scale ×1000).
@@ -61,6 +65,8 @@ fn run(app: &AndroidApp) -> Res<()> {
     exts.fb_composition_layer_settings = true;
     // Mixed reality: the room from the cameras behind the monitor.
     exts.fb_passthrough = true;
+    // Curved monitors: the runtime maps the picture onto a cylinder.
+    exts.khr_composition_layer_cylinder = true;
     let instance = entry
         .create_instance(
             &xr::ApplicationInfo {
@@ -145,17 +151,23 @@ fn run(app: &AndroidApp) -> Res<()> {
         .create_reference_space(xr::ReferenceSpaceType::LOCAL, xr::Posef::IDENTITY)
         .map_err(err("create LOCAL space"))?;
 
-    // With a server configured, the monitor's Surface is created once the
+    // With a server configured, each monitor's Surface is created once the
     // server says how big it is; MediaCodec then renders into it. Otherwise
     // a test pattern (a Surface has one producer at a time).
     let config_dir = app.external_data_path().ok_or("no external data path")?;
     let client_cfg = crate::config::Config::load(&config_dir).map_err(|e| format!("{e:#}"))?;
     info!(
-        "layer filter {:?}, monitor {} m wide at {} m",
+        "layer filter {:?}, 1080p monitor {} m wide at {} m",
         client_cfg.filter, client_cfg.width, client_cfg.distance
     );
-    let (quad_w, quad_dist) = (client_cfg.width, client_cfg.distance);
-    let mut monitor: Option<Monitor> = None;
+    let geometry = arc::Geometry {
+        width_1080p: client_cfg.width,
+        distance: client_cfg.distance,
+        curve: client_cfg.curve,
+        gap: client_cfg.gap_deg.to_radians(),
+    };
+    let curve = geometry.curve;
+    let mut monitors: BTreeMap<MonitorId, Monitor> = BTreeMap::new();
     let mut video = match client_cfg.server {
         Some(cfg) => {
             info!("streaming from {}", cfg.address);
@@ -166,14 +178,24 @@ fn run(app: &AndroidApp) -> Res<()> {
                 "no {}/config: showing the test pattern",
                 config_dir.display()
             );
-            let m = Monitor::create(app, &instance, &session, TEST_WIDTH, TEST_HEIGHT)?;
+            let info = MonitorInfo {
+                id: MonitorId(0),
+                name: "test".into(),
+                width: TEST_WIDTH,
+                height: TEST_HEIGHT,
+                refresh_mhz: 60_000,
+                scale_milli: 1000,
+                x: 0,
+                y: 0,
+            };
+            let m = Monitor::create(app, &instance, &session, info)?;
             draw_test_pattern(&m.window)?;
-            monitor = Some(m);
+            monitors.insert(MonitorId(0), m);
             None
         }
     };
 
-    // Passthrough runs underneath the monitor; without it (no permission,
+    // Passthrough runs underneath the monitors; without it (no permission,
     // old runtime) we just stay in the black void.
     let passthrough = session
         .create_passthrough(xr::PassthroughFlagsFB::IS_RUNNING_AT_CREATION)
@@ -199,14 +221,13 @@ fn run(app: &AndroidApp) -> Res<()> {
     let view_space = session
         .create_reference_space(xr::ReferenceSpaceType::VIEW, xr::Posef::IDENTITY)
         .map_err(err("create VIEW space"))?;
-    // Placed in front of the head on the first tracked frame, then on recenter.
-    let mut monitor_pose: Option<xr::Posef> = None;
-    let mut layout: Option<headset_workspaces_protocol::MonitorInfo> = None;
+    // The arc is centred on the head at the first tracked frame, then on recenter.
+    let mut anchor: Option<Anchor> = None;
 
     // --- Main loop -------------------------------------------------------
     let mut events = xr::EventDataBuffer::new();
     let (mut running, mut focused, mut quit) = (false, false, false);
-    let mut was_live = true;
+    let mut live_count = usize::MAX;
     // The runtime samples Android Surfaces bottom-up (both CPU-drawn and
     // MediaCodec frames showed up flipped): flip at composition, no GPU work.
     let flip = xr::sys::CompositionLayerImageLayoutFB {
@@ -259,28 +280,42 @@ fn run(app: &AndroidApp) -> Res<()> {
                 _ => {}
             }
         }
-        // A new Layout (at start or after a mode change): new Surface and
-        // decoder if the size changed. The old decoder stops before the old
-        // swapchain goes away.
+        // A new Layout (start, add/remove, mode change): Surfaces and
+        // decoders follow it. A decoder stops before its swapchain goes.
         if let Some(v) = video.as_mut()
-            && let Some(l) = v.layout()
+            && let Some(list) = v.layout()
         {
-            if monitor
-                .as_ref()
-                .is_none_or(|m| (m.width, m.height) != (l.width, l.height))
-            {
-                let m = Monitor::create(app, &instance, &session, l.width, l.height)?;
-                v.attach_decoder(m.window.clone(), l.width, l.height)
-                    .map_err(|e| format!("{e:#}"))?;
-                monitor = Some(m);
+            let gone: Vec<MonitorId> = monitors
+                .keys()
+                .filter(|id| !list.iter().any(|m| m.id == **id))
+                .copied()
+                .collect();
+            for id in gone {
+                v.detach_decoder(id);
+                monitors.remove(&id);
+                info!("VR-{} removed", id.0 + 1);
             }
-            info!(
-                "VR-1 is {}x{} scale {}",
-                l.width,
-                l.height,
-                l.scale_milli as f32 / 1000.0
-            );
-            layout = Some(l);
+            for l in list {
+                let resized = monitors
+                    .get(&l.id)
+                    .is_none_or(|m| (m.info.width, m.info.height) != (l.width, l.height));
+                info!(
+                    "VR-{} is {}x{} scale {} at x={}",
+                    l.id.0 + 1,
+                    l.width,
+                    l.height,
+                    l.scale_milli as f32 / 1000.0,
+                    l.x
+                );
+                if resized {
+                    let m = Monitor::create(app, &instance, &session, l.clone())?;
+                    v.attach_decoder(l.id, m.window.clone(), l.width, l.height)
+                        .map_err(|e| format!("{e:#}"))?;
+                    monitors.insert(l.id, m); // drops the old swapchain after its decoder stopped
+                } else if let Some(m) = monitors.get_mut(&l.id) {
+                    m.info = l;
+                }
+            }
         }
         if !running || quit {
             continue;
@@ -294,19 +329,28 @@ fn run(app: &AndroidApp) -> Res<()> {
         } else {
             Default::default()
         };
-        if (input.recenter || monitor_pose.is_none())
-            && let Some(pose) = crate::controls::in_front_of_head(
-                &view_space,
-                &space,
-                state.predicted_display_time,
-                quad_dist,
-            )
+        let head = crate::controls::head_anchor(&view_space, &space, state.predicted_display_time);
+        if (input.recenter || anchor.is_none())
+            && let Some(h) = head
         {
             if input.recenter {
                 info!("recenter");
             }
-            monitor_pose = Some(pose);
+            anchor = Some(h);
         }
+        let placed = arc::arrange(
+            anchor.unwrap_or(Anchor {
+                position: xr::Vector3f::default(),
+                yaw: 0.0,
+            }),
+            &monitors.values().map(Monitor::panel).collect::<Vec<_>>(),
+            &geometry,
+        );
+        // Per-monitor actions apply to the one you look at.
+        let looked_at = head
+            .and_then(|h| arc::looked_at(&placed, h.yaw))
+            .unwrap_or(MonitorId(0));
+
         if input.toggle_passthrough
             && let Some((_, layer)) = &passthrough
         {
@@ -322,38 +366,59 @@ fn run(app: &AndroidApp) -> Res<()> {
             info!("mixed reality {}", if mixed_reality { "on" } else { "off" });
             let _ = controls.buzz(&session);
         }
-        if (input.next_mode || input.prev_mode)
-            && let (Some(v), Some(l)) = (video.as_ref(), layout.as_ref())
-        {
-            let n = PRESETS.len();
-            let current = PRESETS.iter().position(|&(w, h, s)| {
-                (w, h) == (l.width, l.height) && s.abs_diff(l.scale_milli) <= 5
-            });
-            let next = match (current, input.next_mode) {
-                (Some(i), true) => (i + 1) % n,
-                (Some(i), false) => (i + n - 1) % n,
-                (None, _) => 0,
-            };
-            let (w, h, s) = PRESETS[next];
-            info!("mode preset {next}: {w}x{h} scale {}", s as f32 / 1000.0);
-            v.set_mode(w, h, l.refresh_mhz, s);
-            let _ = controls.buzz(&session);
+        if let Some(v) = video.as_ref() {
+            let target = monitors.get(&looked_at).map(|m| &m.info);
+            if (input.next_mode || input.prev_mode)
+                && let Some(l) = target
+            {
+                let n = PRESETS.len();
+                let current = PRESETS.iter().position(|&(w, h, s)| {
+                    (w, h) == (l.width, l.height) && s.abs_diff(l.scale_milli) <= 5
+                });
+                let next = match (current, input.next_mode) {
+                    (Some(i), true) => (i + 1) % n,
+                    (Some(i), false) => (i + n - 1) % n,
+                    (None, _) => 0,
+                };
+                let (w, h, s) = PRESETS[next];
+                info!(
+                    "VR-{} preset {next}: {w}x{h} scale {}",
+                    l.id.0 + 1,
+                    s as f32 / 1000.0
+                );
+                v.set_mode(l.id, w, h, l.refresh_mhz, s);
+                let _ = controls.buzz(&session);
+            }
+            if input.add_monitor {
+                // Same mode as the one you look at.
+                let l = target.or_else(|| monitors.values().next().map(|m| &m.info));
+                let (w, h, r, s) = l.map_or((1920, 1080, 60_000, 1000), |l| {
+                    (l.width, l.height, l.refresh_mhz, l.scale_milli)
+                });
+                info!("add monitor {w}x{h} scale {}", s as f32 / 1000.0);
+                v.add_monitor(w, h, r, s);
+                let _ = controls.buzz(&session);
+            }
+            if input.remove_monitor
+                && looked_at != MonitorId(0)
+                && monitors.contains_key(&looked_at)
+            {
+                info!("remove VR-{}", looked_at.0 + 1);
+                v.remove_monitor(looked_at);
+                let _ = controls.buzz(&session);
+            }
         }
-        // No frames for a while: hide the monitor instead of showing a
-        // frozen last frame (test-pattern mode has no video and is static).
-        let live = video.as_ref().is_none_or(|v| v.is_live());
-        if live != was_live {
-            info!(
-                "stream {}",
-                if live {
-                    "live"
-                } else {
-                    "stalled: monitor hidden"
-                }
-            );
-            was_live = live;
+
+        // A monitor without frames for a while is hidden instead of showing
+        // a frozen last frame (test-pattern mode has no video and is static).
+        let live = |id: MonitorId| video.as_ref().is_none_or(|v| v.is_live(id));
+        let now_live = placed.iter().filter(|p| live(p.id)).count();
+        if now_live != live_count {
+            info!("{now_live} of {} monitors live", placed.len());
+            live_count = now_live;
         }
-        // Layers bottom-up: the room (mixed reality), then the monitor. In
+
+        // Layers bottom-up: the room (mixed reality), then the monitors. In
         // VR mode the room is left out: black void, no projection layer.
         // (openxr 0.22 doesn't export the passthrough layer builder: raw struct.)
         let room = passthrough
@@ -366,6 +431,58 @@ fn run(app: &AndroidApp) -> Res<()> {
                 space: xr::sys::Space::NULL,
                 layer_handle: layer.as_raw(),
             });
+        let visible: Vec<(&arc::Placed, &Monitor)> = placed
+            .iter()
+            .filter(|p| state.should_render && live(p.id))
+            .filter_map(|p| Some((p, monitors.get(&p.id)?)))
+            .collect();
+        // Flat panels: quads.
+        let quads: Vec<xr::CompositionLayerQuad<'_, xr::OpenGlEs>> = visible
+            .iter()
+            .filter(|_| curve <= 0.0)
+            .map(|(p, m)| {
+                let quad = xr::CompositionLayerQuad::new()
+                    .space(&space)
+                    .eye_visibility(xr::EyeVisibility::BOTH)
+                    .sub_image(m.sub_image())
+                    .pose(p.pose)
+                    .size(p.size);
+                let mut raw = quad.into_raw();
+                raw.next = &settings as *const _ as *const c_void; // → flip
+                // SAFETY: same struct, plus a `next` chain that outlives `end()`.
+                unsafe { xr::CompositionLayerQuad::from_raw(raw) }
+            })
+            .collect();
+        // Curved panels: a slice of a cylinder of radius `curve` whose axis
+        // sits `curve` behind the panel centre, so the centre stays where a
+        // flat panel would be.
+        let cylinders: Vec<xr::CompositionLayerCylinderKHR<'_, xr::OpenGlEs>> = visible
+            .iter()
+            .filter(|_| curve > 0.0)
+            .map(|(p, m)| {
+                let c = p.pose.position;
+                let axis = xr::Vector3f {
+                    x: c.x + p.yaw.sin() * curve,
+                    y: c.y,
+                    z: c.z + p.yaw.cos() * curve,
+                };
+                let cyl = xr::CompositionLayerCylinderKHR::new()
+                    .space(&space)
+                    .eye_visibility(xr::EyeVisibility::BOTH)
+                    .sub_image(m.sub_image())
+                    .pose(xr::Posef {
+                        orientation: p.pose.orientation,
+                        position: axis,
+                    })
+                    .radius(curve)
+                    .central_angle(p.size.width / curve)
+                    .aspect_ratio(p.size.width / p.size.height);
+                let mut raw = cyl.into_raw();
+                raw.next = &settings as *const _ as *const c_void; // → flip
+                // SAFETY: same struct, plus a `next` chain that outlives `end()`.
+                unsafe { xr::CompositionLayerCylinderKHR::from_raw(raw) }
+            })
+            .collect();
         let mut layers: Vec<&xr::CompositionLayerBase<'_, xr::OpenGlEs>> = Vec::new();
         if let Some(room) = &room {
             // SAFETY: every composition layer starts with the base header and
@@ -374,48 +491,8 @@ fn run(app: &AndroidApp) -> Res<()> {
             layers
                 .push(unsafe { &*(room as *const xr::sys::CompositionLayerPassthroughFB).cast() });
         }
-        let Some(m) = monitor.as_ref().filter(|_| state.should_render && live) else {
-            frame_stream
-                .end(
-                    state.predicted_display_time,
-                    xr::EnvironmentBlendMode::OPAQUE,
-                    &layers,
-                )
-                .map_err(err("end frame"))?;
-            continue;
-        };
-        let quad = xr::CompositionLayerQuad::new()
-            .space(&space)
-            .eye_visibility(xr::EyeVisibility::BOTH)
-            .sub_image(
-                xr::SwapchainSubImage::new()
-                    .swapchain(&m.swapchain)
-                    .image_array_index(0)
-                    .image_rect(xr::Rect2Di {
-                        offset: xr::Offset2Di { x: 0, y: 0 },
-                        extent: xr::Extent2Di {
-                            width: m.width as i32,
-                            height: m.height as i32,
-                        },
-                    }),
-            )
-            .pose(monitor_pose.unwrap_or(xr::Posef {
-                orientation: xr::Quaternionf::IDENTITY,
-                position: xr::Vector3f {
-                    x: 0.0,
-                    y: 0.0,
-                    z: -quad_dist,
-                },
-            }))
-            .size(xr::Extent2Df {
-                width: quad_w,
-                height: quad_w * m.height as f32 / m.width as f32,
-            });
-        let mut raw = quad.into_raw();
-        raw.next = &settings as *const _ as *const c_void; // → flip
-        // SAFETY: same struct, plus a `next` chain that outlives `end()`.
-        let quad = unsafe { xr::CompositionLayerQuad::from_raw(raw) };
-        layers.push(&quad);
+        layers.extend(quads.iter().map(|q| &**q));
+        layers.extend(cylinders.iter().map(|c| &**c));
         frame_stream
             .end(
                 state.predicted_display_time,
@@ -427,12 +504,12 @@ fn run(app: &AndroidApp) -> Res<()> {
     Ok(())
 }
 
-/// One VR monitor: a Surface-backed swapchain and its window.
+/// One VR monitor: a Surface-backed swapchain, its window and what the
+/// server says about it.
 struct Monitor {
     swapchain: xr::Swapchain<xr::OpenGlEs>,
     window: ndk::native_window::NativeWindow,
-    width: u32,
-    height: u32,
+    info: MonitorInfo,
 }
 
 impl Monitor {
@@ -440,20 +517,48 @@ impl Monitor {
         app: &AndroidApp,
         instance: &xr::Instance,
         session: &xr::Session<xr::OpenGlEs>,
-        width: u32,
-        height: u32,
+        info: MonitorInfo,
     ) -> Res<Self> {
-        let (swapchain, surface) = create_surface_swapchain(instance, session, width, height)?;
+        let (swapchain, surface) =
+            create_surface_swapchain(instance, session, info.width, info.height)?;
         let window =
             unsafe { ndk::native_window::NativeWindow::from_surface(jni_env(app)?, surface) }
                 .ok_or("ANativeWindow_fromSurface failed")?;
-        info!("monitor surface {width}x{height} created");
+        info!(
+            "VR-{} surface {}x{} created",
+            info.id.0 + 1,
+            info.width,
+            info.height
+        );
         Ok(Self {
             swapchain,
             window,
-            width,
-            height,
+            info,
         })
+    }
+
+    /// The whole Surface as a layer's image.
+    fn sub_image(&self) -> xr::SwapchainSubImage<'_, xr::OpenGlEs> {
+        xr::SwapchainSubImage::new()
+            .swapchain(&self.swapchain)
+            .image_array_index(0)
+            .image_rect(xr::Rect2Di {
+                offset: xr::Offset2Di { x: 0, y: 0 },
+                extent: xr::Extent2Di {
+                    width: self.info.width as i32,
+                    height: self.info.height as i32,
+                },
+            })
+    }
+
+    fn panel(&self) -> Panel {
+        let i = &self.info;
+        Panel {
+            id: i.id,
+            layout_x: i.x,
+            logical_width: i.width as f32 * 1000.0 / i.scale_milli.max(1) as f32,
+            aspect: i.height as f32 / i.width as f32,
+        }
     }
 }
 

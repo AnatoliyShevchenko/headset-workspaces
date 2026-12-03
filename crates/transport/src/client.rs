@@ -2,6 +2,7 @@
 //! reassembly, IDR requests after loss, RTT pings, periodic stats. Only
 //! where frames go (a pipe, MediaCodec) differs, so that's the `sink`.
 
+use std::collections::HashMap;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
@@ -58,7 +59,7 @@ pub async fn run_client(
     cfg: ClientConfig,
     outgoing: &mut tokio::sync::mpsc::UnboundedReceiver<Control>,
     mut on_layout: impl FnMut(&[MonitorInfo]),
-    mut sink: impl FnMut(Frame) -> Delivery,
+    mut sink: impl FnMut(MonitorId, Frame) -> Delivery,
 ) -> Result<()> {
     let start = Instant::now();
     let now_us = || start.elapsed().as_micros() as u64;
@@ -78,8 +79,8 @@ pub async fn run_client(
         other => bail!("unexpected reply {other:?}"),
     }
 
-    let mut reasm = Reassembler::default();
-    let mut last_recovery: Option<Instant> = None;
+    // Per monitor: each stream has its own frame ids, losses and IDRs.
+    let mut streams: HashMap<MonitorId, Stream> = HashMap::new();
     let mut ping = tokio::time::interval(Duration::from_secs(1));
     let mut report =
         tokio::time::interval_at(tokio::time::Instant::now() + REPORT_EVERY, REPORT_EVERY);
@@ -88,23 +89,27 @@ pub async fn run_client(
 
     loop {
         // At start (or after loss) keep asking until a key frame shows up.
-        if reasm.waiting_for_key() && last_recovery.is_none_or(|t| t.elapsed() >= RECOVERY_THROTTLE)
-        {
-            last_recovery = Some(Instant::now());
-            ctl_tx
-                .send(&Control::RecoveryRequest {
-                    monitor_id: MonitorId(0),
-                })
-                .await?;
+        for (&monitor_id, st) in &mut streams {
+            if st.reasm.waiting_for_key()
+                && st
+                    .last_recovery
+                    .is_none_or(|t| t.elapsed() >= RECOVERY_THROTTLE)
+            {
+                st.last_recovery = Some(Instant::now());
+                ctl_tx
+                    .send(&Control::RecoveryRequest { monitor_id })
+                    .await?;
+            }
         }
         tokio::select! {
             m = media.recv() => {
                 let Media::Video(p) = m? else { continue };
+                let monitor = p.monitor_id;
                 let mut closed = false;
-                reasm.push_with(p, |ev| match ev {
+                streams.entry(monitor).or_default().reasm.push_with(p, |ev| match ev {
                     Reassembled::Frame(f) => {
                         let (len, key) = (f.data.len() as u64, f.key);
-                        match sink(f) {
+                        match sink(monitor, f) {
                             Delivery::Accepted => {
                                 stats.frames += 1;
                                 stats.bytes += len;
@@ -123,7 +128,7 @@ pub async fn run_client(
                     }
                     Reassembled::NeedKeyFrame { lost_frames } => {
                         stats.lost += lost_frames as u64;
-                        tracing::warn!("lost {lost_frames} frame(s), waiting for IDR");
+                        tracing::warn!("VR-{}: lost {lost_frames} frame(s), waiting for IDR", monitor.0 + 1);
                         true
                     }
                 });
@@ -139,6 +144,9 @@ pub async fn run_client(
                 }
                 Some(Control::Layout { monitors }) => {
                     tracing::info!("layout: {monitors:?}");
+                    // Forget removed monitors (late packets would recreate
+                    // them, but they stop with the monitor).
+                    streams.retain(|id, _| monitors.iter().any(|m| m.id == *id));
                     on_layout(&monitors);
                 }
                 Some(other) => tracing::debug!("ignoring {other:?}"),
@@ -152,6 +160,12 @@ pub async fn run_client(
             _ = report.tick() => stats.report(),
         }
     }
+}
+
+#[derive(Default)]
+struct Stream {
+    reasm: Reassembler,
+    last_recovery: Option<Instant>,
 }
 
 struct Stats {

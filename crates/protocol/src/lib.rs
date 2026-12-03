@@ -9,18 +9,18 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 pub mod video;
 
 /// Bumped on every incompatible change; checked in the handshake.
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// QUIC ALPN identifier.
 /// Carries the protocol version, so a mismatched peer fails the TLS
 /// handshake instead of misparsing messages (keep in sync, see test).
-pub const ALPN: &[u8] = b"headset-workspaces/3";
+pub const ALPN: &[u8] = b"headset-workspaces/4";
 
 /// Default server UDP port.
 pub const DEFAULT_PORT: u16 = 47800;
 
 /// Server-side identifier of a VR monitor slot (`VR-1` … `VR-N`, TZ §4.2.1).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct MonitorId(pub u8);
 
 /// Microseconds on the server's monotonic clock.
@@ -99,11 +99,16 @@ pub enum Control {
     Layout {
         monitors: Vec<MonitorInfo>,
     },
+    /// Client → server: one more VR monitor (up to the smaller of both
+    /// sides' limits); the server answers with a new `Layout`.
     AddMonitor {
         width: u32,
         height: u32,
         refresh_mhz: u32,
+        scale_milli: u32,
     },
+    /// Client → server: remove a VR monitor (not VR-1); Hyprland moves its
+    /// workspaces to the remaining monitors.
     RemoveMonitor {
         id: MonitorId,
     },

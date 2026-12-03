@@ -37,7 +37,7 @@ fn main() -> Result<()> {
                  headset-workspaces-server capture <output> [--frames N] [--shm] [--dump FILE.ppm]\n  \
                  headset-workspaces-server encode <output> [--frames N] [--fps N] [--bitrate KBPS] [--rc cbr|vbr|qvbr] [--quality Q] [--out FILE.hevc] [--dump LAST.ppm]\n  \
                  headset-workspaces-server view [--mode WxH@FPS] [--bitrate KBPS]   (HEVC to stdout; pipe into mpv)\n  \
-                 headset-workspaces-server serve [--listen ADDR:PORT] [--mode WxH@FPS] [--bitrate KBPS] [--quality Q] [--scale S] [--keep-physical]\n  \
+                 headset-workspaces-server serve [--listen ADDR:PORT] [--mode WxH@FPS] [--bitrate KBPS] [--quality Q] [--scale S] [--max-monitors N] [--keep-physical]\n  \
                  headset-workspaces-server token   (print the pairing token clients must send)"
             );
             std::process::exit(2);
@@ -469,22 +469,28 @@ fn serve_cmd(args: Vec<String>) -> Result<()> {
     let mut it = args.into_iter();
     let mut listen: std::net::SocketAddr =
         format!("0.0.0.0:{}", headset_workspaces_protocol::DEFAULT_PORT).parse()?;
-    // Physical monitors go dark while a headset is connected (TZ §4.2).
-    let mut disable_physical = true;
-    let mut cfg = pipeline::PipelineConfig {
-        mode: parse_mode("1920x1080@60")?,
-        scale: 1.0,
-        peak_kbps: 20_000,
-        quality: DEFAULT_QVBR_QUALITY,
+    let mut cfg = serve::ServeConfig {
+        monitor: serve::MonitorDefaults {
+            mode: parse_mode("1920x1080@60")?,
+            scale: 1.0,
+            peak_kbps: 20_000,
+            quality: DEFAULT_QVBR_QUALITY,
+        },
+        max_monitors: 3,
+        // Physical monitors go dark while a headset is connected (TZ §4.2).
+        disable_physical: true,
     };
     while let Some(a) = it.next() {
         match a.as_str() {
             "--listen" => listen = it.next().context("--listen ADDR:PORT")?.parse()?,
-            "--mode" => cfg.mode = parse_mode(&it.next().context("--mode WxH@FPS")?)?,
-            "--bitrate" => cfg.peak_kbps = it.next().context("--bitrate KBPS")?.parse()?,
-            "--quality" => cfg.quality = it.next().context("--quality Q")?.parse()?,
-            "--scale" => cfg.scale = it.next().context("--scale S")?.parse()?,
-            "--keep-physical" => disable_physical = false,
+            "--mode" => cfg.monitor.mode = parse_mode(&it.next().context("--mode WxH@FPS")?)?,
+            "--bitrate" => cfg.monitor.peak_kbps = it.next().context("--bitrate KBPS")?.parse()?,
+            "--quality" => cfg.monitor.quality = it.next().context("--quality Q")?.parse()?,
+            "--scale" => cfg.monitor.scale = it.next().context("--scale S")?.parse()?,
+            "--max-monitors" => {
+                cfg.max_monitors = it.next().context("--max-monitors N")?.parse()?
+            }
+            "--keep-physical" => cfg.disable_physical = false,
             other => anyhow::bail!("unknown argument {other}"),
         }
     }
@@ -501,7 +507,7 @@ fn serve_cmd(args: Vec<String>) -> Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    let result = rt.block_on(serve::serve(listen, cfg, token, disable_physical));
+    let result = rt.block_on(serve::serve(listen, cfg, token));
     cleanup::remove_all();
     result
 }

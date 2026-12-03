@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use anyhow::{Context, Result};
+use headset_workspaces_protocol::MonitorId;
 use headset_workspaces_protocol::video::hevc_is_idr;
 use tokio::sync::mpsc;
 
@@ -16,6 +17,10 @@ use crate::{cleanup, keepalive::KeepAlive};
 
 #[derive(Debug, Clone)]
 pub struct PipelineConfig {
+    /// Slot: VR-1 is 0, VR-2 is 1, …
+    pub id: MonitorId,
+    /// Where the session places it in the compositor layout.
+    pub position: Position,
     pub mode: Mode,
     /// Hyprland scale of the headless output.
     pub scale: f64,
@@ -25,6 +30,7 @@ pub struct PipelineConfig {
 
 #[derive(Debug)]
 pub struct EncodedFrame {
+    pub monitor: MonitorId,
     /// One access unit, Annex B.
     pub data: Vec<u8>,
     /// Capture time, µs on the server's CLOCK_MONOTONIC.
@@ -33,9 +39,10 @@ pub struct EncodedFrame {
 }
 
 /// What the pipeline reports each time the monitor (re)starts streaming:
-/// at start and after every mode change.
+/// at start and after every reconfiguration.
 #[derive(Debug, Clone)]
 pub struct Started {
+    pub id: MonitorId,
     pub output: OutputName,
     pub width: u32,
     pub height: u32,
@@ -44,13 +51,14 @@ pub struct Started {
     pub position: Position,
 }
 
-/// A requested mode change, applied between frames.
-type ModeRequest = Arc<Mutex<Option<(Mode, f64)>>>;
+/// A requested reconfiguration (mode, scale, layout position), applied
+/// between frames.
+type Reconfigure = Arc<Mutex<Option<(Mode, f64, Position)>>>;
 
 pub struct Pipeline {
     stop: Arc<AtomicBool>,
     force_idr: Arc<AtomicBool>,
-    mode: ModeRequest,
+    reconfigure: Reconfigure,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -64,16 +72,16 @@ impl Pipeline {
     ) -> Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let force_idr = Arc::new(AtomicBool::new(false));
-        let mode: ModeRequest = Arc::default();
+        let reconfigure: Reconfigure = Arc::default();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let thread = {
             let ctl = Control {
                 stop: stop.clone(),
                 force_idr: force_idr.clone(),
-                mode: mode.clone(),
+                reconfigure: reconfigure.clone(),
             };
             std::thread::Builder::new()
-                .name("video-VR-1".into())
+                .name(format!("video-VR-{}", cfg.id.0 + 1))
                 .spawn(move || {
                     if let Err(e) = run(cfg, &ctl, &tx, &layouts, &ready_tx) {
                         tracing::error!("video pipeline: {e:#}");
@@ -85,7 +93,7 @@ impl Pipeline {
         Ok(Self {
             stop,
             force_idr,
-            mode,
+            reconfigure,
             thread: Some(thread),
         })
     }
@@ -95,10 +103,10 @@ impl Pipeline {
         self.force_idr.store(true, Ordering::SeqCst);
     }
 
-    /// Switches the monitor to `mode`/`scale` in place (it isn't recreated,
-    /// so windows and workspaces stay); a new `Started` follows.
-    pub fn request_mode(&self, mode: Mode, scale: f64) {
-        *self.mode.lock().unwrap_or_else(|e| e.into_inner()) = Some((mode, scale));
+    /// Switches the monitor to `mode`/`scale`/`position` in place (it isn't
+    /// recreated, so windows and workspaces stay); a new `Started` follows.
+    pub fn request_reconfigure(&self, mode: Mode, scale: f64, position: Position) {
+        *self.reconfigure.lock().unwrap_or_else(|e| e.into_inner()) = Some((mode, scale, position));
     }
 }
 
@@ -116,7 +124,7 @@ impl Drop for Pipeline {
 struct Control {
     stop: Arc<AtomicBool>,
     force_idr: Arc<AtomicBool>,
-    mode: ModeRequest,
+    reconfigure: Reconfigure,
 }
 
 fn run(
@@ -127,44 +135,24 @@ fn run(
     ready: &std::sync::mpsc::Sender<Result<()>>,
 ) -> Result<()> {
     let mut backend = HyprlandBackend::connect()?;
-    // Directly right of the rightmost output, so the cursor can cross over.
-    let x = backend
-        .outputs()?
-        .iter()
-        .filter(|o| o.enabled)
-        .map(|o| o.position.x + o.logical_size().0)
-        .max()
-        .unwrap_or(0);
-    let position = Position { x, y: 0 };
-    let output = backend.create_virtual_output(cfg.mode, position, cfg.scale)?;
+    let output = backend.create_virtual_output(cfg.mode, cfg.position, cfg.scale)?;
     cleanup::track(&output);
-    let result = stream(
-        &cfg,
-        &mut backend,
-        &output,
-        position,
-        ctl,
-        tx,
-        layouts,
-        ready,
-    );
+    let result = stream(&cfg, &mut backend, &output, ctl, tx, layouts, ready);
     cleanup::remove(&output);
     result
 }
 
-#[allow(clippy::too_many_arguments)]
 fn stream(
     cfg: &PipelineConfig,
     backend: &mut HyprlandBackend,
     output: &OutputName,
-    position: Position,
     ctl: &Control,
     tx: &mpsc::Sender<EncodedFrame>,
     layouts: &mpsc::UnboundedSender<Started>,
     ready: &std::sync::mpsc::Sender<Result<()>>,
 ) -> Result<()> {
     let _keepalive = KeepAlive::start(&output.0)?;
-    let (mut mode, mut scale) = (cfg.mode, cfg.scale);
+    let (mut mode, mut scale, mut position) = (cfg.mode, cfg.scale, cfg.position);
     let mut ready = Some(ready);
     loop {
         let (mut cap, width, height) = open_capture(output, mode)?;
@@ -182,13 +170,16 @@ fn stream(
             },
         )?;
         tracing::info!(
-            "{} streaming {width}x{height} (scale {scale}) HEVC {:?} q{} peak {} kbps",
+            "{} streaming {width}x{height} (scale {scale}) at {},{} HEVC {:?} q{} peak {} kbps",
             output.0,
+            position.x,
+            position.y,
             enc.rate_control(),
             cfg.quality,
             cfg.peak_kbps
         );
         let _ = layouts.send(Started {
+            id: cfg.id,
             output: output.clone(),
             width,
             height,
@@ -200,19 +191,22 @@ fn stream(
             let _ = r.send(Ok(()));
         }
 
-        let Some(next) = encode_until_mode_change(&mut cap, &mut enc, output, ctl, tx)? else {
+        let Some(next) = encode_until_reconfigure(cfg.id, &mut cap, &mut enc, output, ctl, tx)?
+        else {
             return Ok(()); // stopped
         };
         // Free the capture buffers before the output changes size.
         drop(enc);
         drop(cap);
-        (mode, scale) = next;
+        (mode, scale, position) = next;
         tracing::info!(
-            "{} → {}x{}@{} scale {scale}",
+            "{} → {}x{}@{} scale {scale} at {},{}",
             output.0,
             mode.width,
             mode.height,
-            mode.refresh_mhz / 1000
+            mode.refresh_mhz / 1000,
+            position.x,
+            position.y
         );
         backend.configure_output(output, mode, position, scale)?;
     }
@@ -248,20 +242,26 @@ fn open_capture(output: &OutputName, mode: Mode) -> Result<(Capturer, u32, u32)>
     Ok((cap, w, h))
 }
 
-/// Streams frames until `stop` (→ `None`) or a mode change is requested.
-fn encode_until_mode_change(
+/// Streams frames until `stop` (→ `None`) or a reconfiguration is requested.
+fn encode_until_reconfigure(
+    id: MonitorId,
     cap: &mut Capturer,
     enc: &mut VaapiEncoder,
     output: &OutputName,
     ctl: &Control,
     tx: &mpsc::Sender<EncodedFrame>,
-) -> Result<Option<(Mode, f64)>> {
+) -> Result<Option<(Mode, f64, Position)>> {
     let mut stats = StageStats::default();
     loop {
         if ctl.stop.load(Ordering::SeqCst) {
             return Ok(None);
         }
-        if let Some(next) = ctl.mode.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        if let Some(next) = ctl
+            .reconfigure
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
             return Ok(Some(next));
         }
         let t_wait = std::time::Instant::now();
@@ -286,6 +286,7 @@ fn encode_until_mode_change(
             continue;
         }
         let frame = EncodedFrame {
+            monitor: id,
             key: hevc_is_idr(&data),
             timestamp_us: f.ready.as_micros() as u64,
             data,

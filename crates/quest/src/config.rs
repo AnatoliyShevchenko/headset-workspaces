@@ -8,6 +8,8 @@
 //! filter=ss-quality           # none | ss | ss-quality | sharp | sharp-quality | auto, comma-separated
 //! width=1.6                   # monitor width, metres
 //! distance=1.5                # distance from the user, metres
+//! curve=2                     # monitor curvature radius, metres (0 = flat)
+//! gap=3                       # gap between monitors, degrees
 //! passthrough=on              # on: mixed reality (the room around the monitor), off: black void
 //! ```
 
@@ -30,6 +32,10 @@ pub struct Config {
     /// Monitor quad width and distance, metres.
     pub width: f32,
     pub distance: f32,
+    /// Curvature radius of the monitors, metres; 0 = flat.
+    pub curve: f32,
+    /// Gap between neighbouring monitors, degrees.
+    pub gap_deg: f32,
     /// Start in mixed reality (toggle in the headset with grip + stick).
     pub passthrough: bool,
 }
@@ -49,6 +55,9 @@ impl Config {
         // ≈ 27" monitor at arm's length.
         let (mut width, mut distance) = (1.6f32, 1.5f32);
         let mut passthrough = true;
+        // Curved like a desk monitor, a bit more than 1800R scaled up.
+        let mut curve = 2.0f32;
+        let mut gap_deg = 3.0f32;
         for line in text
             .lines()
             .map(|l| l.split('#').next().unwrap_or("").trim())
@@ -60,6 +69,8 @@ impl Config {
                 Some(("filter", v)) => filter = v.to_owned(),
                 Some(("width", v)) => width = v.parse().context("width= metres")?,
                 Some(("distance", v)) => distance = v.parse().context("distance= metres")?,
+                Some(("curve", v)) => curve = v.parse().context("curve= metres (0 = flat)")?,
+                Some(("gap", v)) => gap_deg = v.parse().context("gap= degrees")?,
                 Some(("passthrough", v)) => {
                     passthrough = match v {
                         "on" | "true" | "1" => true,
@@ -80,6 +91,8 @@ impl Config {
             filter: parse_filter(&filter)?,
             width,
             distance,
+            curve,
+            gap_deg,
             passthrough,
         })
     }

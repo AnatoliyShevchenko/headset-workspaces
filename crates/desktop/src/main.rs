@@ -9,7 +9,7 @@ use std::io::Write;
 
 use anyhow::{Context, Result, bail};
 use headset_workspaces_protocol::video::HEVC_AUD;
-use headset_workspaces_protocol::{Capabilities, Codec};
+use headset_workspaces_protocol::{Capabilities, Codec, MonitorId};
 use headset_workspaces_transport::client::{ClientConfig, Delivery, resolve, run_client};
 use tracing_subscriber::EnvFilter;
 
@@ -65,10 +65,16 @@ fn main() -> Result<()> {
         cfg,
         &mut outgoing,
         |_| {},
-        |f| match out_tx.try_send(f.data) {
-            Ok(()) => Delivery::Accepted,
-            Err(std::sync::mpsc::TrySendError::Full(_)) => Delivery::Busy,
-            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => Delivery::Closed,
+        |monitor, f| {
+            // One window: only VR-1 goes to the player.
+            if monitor != MonitorId(0) {
+                return Delivery::Accepted;
+            }
+            match out_tx.try_send(f.data) {
+                Ok(()) => Delivery::Accepted,
+                Err(std::sync::mpsc::TrySendError::Full(_)) => Delivery::Busy,
+                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => Delivery::Closed,
+            }
         },
     ));
     drop(out_tx);

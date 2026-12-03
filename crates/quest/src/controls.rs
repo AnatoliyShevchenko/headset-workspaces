@@ -1,19 +1,27 @@
-//! Right Touch controller input (OpenXR actions) and placing the monitor
-//! in front of the user.
+//! Touch controller input (OpenXR actions) and where the user is looking.
 //!
-//! - grip + A / grip + B: next / previous monitor mode preset (grip guards
-//!   against accidental presses), confirmed by a short vibration;
-//! - thumbstick click: recenter the monitor in front of you (TZ §7.3);
+//! Right hand:
+//! - grip + A / grip + B: next / previous mode preset of the monitor you
+//!   look at (grip guards against accidental presses);
+//! - thumbstick click: recenter the monitors in front of you (TZ §7.3);
 //! - grip + thumbstick click: toggle mixed reality (passthrough) / black void.
+//!
+//! Left hand:
+//! - grip + X: add a monitor; grip + Y: remove the one you look at (not VR-1).
+//!
+//! Every action is confirmed by a short vibration.
 
 use openxr as xr;
 
 pub struct Controls {
     set: xr::ActionSet,
-    grip: xr::Action<bool>,
+    right_grip: xr::Action<bool>,
     a: xr::Action<bool>,
     b: xr::Action<bool>,
     stick: xr::Action<bool>,
+    left_grip: xr::Action<bool>,
+    x: xr::Action<bool>,
+    y: xr::Action<bool>,
     haptic: xr::Action<xr::Haptic>,
 }
 
@@ -24,6 +32,8 @@ pub struct Input {
     pub prev_mode: bool,
     pub recenter: bool,
     pub toggle_passthrough: bool,
+    pub add_monitor: bool,
+    pub remove_monitor: bool,
 }
 
 type Res<T> = Result<T, String>;
@@ -39,18 +49,17 @@ impl Controls {
         let set = instance
             .create_action_set("main", "Main", 0)
             .map_err(err("create action set"))?;
-        let grip = set
-            .create_action::<bool>("grip", "Grip", &[])
-            .map_err(err("grip action"))?;
-        let a = set
-            .create_action::<bool>("next_mode", "Next mode", &[])
-            .map_err(err("A action"))?;
-        let b = set
-            .create_action::<bool>("prev_mode", "Previous mode", &[])
-            .map_err(err("B action"))?;
-        let stick = set
-            .create_action::<bool>("recenter", "Recenter", &[])
-            .map_err(err("stick action"))?;
+        let action = |name: &str, label: &str| {
+            set.create_action::<bool>(name, label, &[])
+                .map_err(err("create action"))
+        };
+        let right_grip = action("right_grip", "Right grip")?;
+        let a = action("next_mode", "Next mode")?;
+        let b = action("prev_mode", "Previous mode")?;
+        let stick = action("recenter", "Recenter")?;
+        let left_grip = action("left_grip", "Left grip")?;
+        let x = action("add_monitor", "Add monitor")?;
+        let y = action("remove_monitor", "Remove monitor")?;
         let haptic = set
             .create_action::<xr::Haptic>("haptic", "Haptic", &[])
             .map_err(err("haptic action"))?;
@@ -60,12 +69,16 @@ impl Controls {
             .suggest_interaction_profile_bindings(
                 path("/interaction_profiles/oculus/touch_controller")?,
                 &[
-                    // a bool action on a float input: the runtime thresholds it
-                    xr::Binding::new(&grip, path("/user/hand/right/input/squeeze/value")?),
+                    // bool actions on float grips: the runtime thresholds them
+                    xr::Binding::new(&right_grip, path("/user/hand/right/input/squeeze/value")?),
                     xr::Binding::new(&a, path("/user/hand/right/input/a/click")?),
                     xr::Binding::new(&b, path("/user/hand/right/input/b/click")?),
                     xr::Binding::new(&stick, path("/user/hand/right/input/thumbstick/click")?),
+                    xr::Binding::new(&left_grip, path("/user/hand/left/input/squeeze/value")?),
+                    xr::Binding::new(&x, path("/user/hand/left/input/x/click")?),
+                    xr::Binding::new(&y, path("/user/hand/left/input/y/click")?),
                     xr::Binding::new(&haptic, path("/user/hand/right/output/haptic")?),
+                    xr::Binding::new(&haptic, path("/user/hand/left/output/haptic")?),
                 ],
             )
             .map_err(err("suggest bindings"))?;
@@ -74,10 +87,13 @@ impl Controls {
             .map_err(err("attach action sets"))?;
         Ok(Self {
             set,
-            grip,
+            right_grip,
             a,
             b,
             stick,
+            left_grip,
+            x,
+            y,
             haptic,
         })
     }
@@ -92,20 +108,27 @@ impl Controls {
             a.state(session, xr::Path::NULL)
                 .map_err(err("action state"))
         };
-        let pressed =
-            |s: &xr::ActionState<bool>| s.is_active && s.changed_since_last_sync && s.current_state;
-        let grip = state(&self.grip)?;
-        let held = grip.is_active && grip.current_state;
-        let stick = pressed(&state(&self.stick)?);
+        let pressed = |a: &xr::Action<bool>| -> Res<bool> {
+            let s = state(a)?;
+            Ok(s.is_active && s.changed_since_last_sync && s.current_state)
+        };
+        let held = |a: &xr::Action<bool>| -> Res<bool> {
+            let s = state(a)?;
+            Ok(s.is_active && s.current_state)
+        };
+        let (right_held, left_held) = (held(&self.right_grip)?, held(&self.left_grip)?);
+        let stick = pressed(&self.stick)?;
         Ok(Input {
-            next_mode: held && pressed(&state(&self.a)?),
-            prev_mode: held && pressed(&state(&self.b)?),
-            recenter: !held && stick,
-            toggle_passthrough: held && stick,
+            next_mode: right_held && pressed(&self.a)?,
+            prev_mode: right_held && pressed(&self.b)?,
+            recenter: !right_held && stick,
+            toggle_passthrough: right_held && stick,
+            add_monitor: left_held && pressed(&self.x)?,
+            remove_monitor: left_held && pressed(&self.y)?,
         })
     }
 
-    /// Short click on the right controller.
+    /// Short click on both controllers.
     pub fn buzz(&self, session: &xr::Session<xr::OpenGlEs>) -> Res<()> {
         self.haptic
             .apply_feedback(
@@ -120,41 +143,27 @@ impl Controls {
     }
 }
 
-/// A pose `distance` metres in front of the head, at head height, upright
-/// and facing the user (yaw only, so it doesn't tilt with the head).
-/// `None` while tracking isn't valid.
-pub fn in_front_of_head(
+/// Head position and horizontal look direction (yaw, radians; 0 = −Z,
+/// positive = turning left). `None` while tracking isn't valid or when
+/// looking straight up/down.
+pub fn head_anchor(
     view: &xr::Space,
     base: &xr::Space,
     time: xr::Time,
-    distance: f32,
-) -> Option<xr::Posef> {
+) -> Option<crate::arc::Anchor> {
     let loc = view.locate(base, time).ok()?;
     let valid = xr::SpaceLocationFlags::POSITION_VALID | xr::SpaceLocationFlags::ORIENTATION_VALID;
     if !loc.location_flags.contains(valid) {
         return None;
     }
-    let (q, p) = (loc.pose.orientation, loc.pose.position);
-    let f = rotate(q, [0.0, 0.0, -1.0]); // head forward
-    let len = (f[0] * f[0] + f[2] * f[2]).sqrt();
-    if len < 1e-3 {
-        return None; // looking straight up/down: no horizontal direction
+    let f = rotate(loc.pose.orientation, [0.0, 0.0, -1.0]); // head forward
+    if (f[0] * f[0] + f[2] * f[2]).sqrt() < 1e-3 {
+        return None;
     }
-    let (dx, dz) = (f[0] / len, f[2] / len);
     // Rotation about Y by `yaw` maps (0,0,-1) to (-sin yaw, 0, -cos yaw).
-    let yaw = (-dx).atan2(-dz);
-    Some(xr::Posef {
-        orientation: xr::Quaternionf {
-            x: 0.0,
-            y: (yaw / 2.0).sin(),
-            z: 0.0,
-            w: (yaw / 2.0).cos(),
-        },
-        position: xr::Vector3f {
-            x: p.x + dx * distance,
-            y: p.y,
-            z: p.z + dz * distance,
-        },
+    Some(crate::arc::Anchor {
+        position: loc.pose.position,
+        yaw: (-f[0]).atan2(-f[2]),
     })
 }
 
