@@ -14,6 +14,10 @@ mod mic;
 #[cfg(target_os = "android")]
 mod panel;
 #[cfg(target_os = "android")]
+mod raymouse;
+#[cfg(target_os = "android")]
 mod speaker;
+#[cfg(target_os = "android")]
+mod text;
 #[cfg(target_os = "android")]
 mod video;

@@ -12,6 +12,8 @@ mod pipeline;
 mod serve;
 mod sound;
 mod state;
+mod vkbd;
+mod vptr;
 
 use anyhow::{Context, Result};
 use backend::{CompositorBackend, hyprland::HyprlandBackend};

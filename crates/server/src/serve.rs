@@ -7,7 +7,9 @@ use std::time::Duration;
 
 use anyhow::{Result, bail};
 use headset_workspaces_protocol::video::packetize;
-use headset_workspaces_protocol::{Control, Media, MonitorId, MonitorInfo, PROTOCOL_VERSION};
+use headset_workspaces_protocol::{
+    Control, Media, MonitorId, MonitorInfo, PROTOCOL_VERSION, PointerEvent,
+};
 use headset_workspaces_transport::{
     ControlReceiver, ControlSender, MediaChannel, ReliableSender, Server, Session,
 };
@@ -251,6 +253,10 @@ async fn stream(
     let mut mic: Option<crate::mic::VirtualMic> = None;
     // Desktop sound to the headset, while the client has it on.
     let mut sound: Option<crate::sound::VirtualOutput> = None;
+    // Typing from the headset keyboard (created on first use).
+    let mut keyboard: Option<crate::vkbd::VirtualKeyboard> = None;
+    // The controller ray as a mouse (created on first use).
+    let mut pointer: Option<crate::vptr::VirtualPointer> = None;
     let (mut rx, mut writer) = match frames {
         Frames::Datagrams(rx) => (Some(rx), None),
         Frames::Reliable(w) => (None, Some(w)),
@@ -293,6 +299,37 @@ async fn stream(
             }
             msg = ctl_rx.recv() => match msg? {
                 Some(Control::RecoveryRequest { monitor_id }) => monitors.request_idr(monitor_id),
+                Some(Control::Pointer(ev)) => {
+                    if pointer.is_none() {
+                        match tokio::task::block_in_place(crate::vptr::VirtualPointer::start) {
+                            Ok(p) => pointer = Some(p),
+                            Err(e) => tracing::warn!("virtual pointer: {e:#}"),
+                        }
+                    }
+                    if let Some(p) = &pointer {
+                        use crate::vptr::Cmd;
+                        match ev {
+                            PointerEvent::Move { monitor, x, y } => {
+                                if let Some(output) = monitors.output_name(monitor) {
+                                    p.send(Cmd::Move(output, x, y));
+                                }
+                            }
+                            PointerEvent::Button { button, pressed } => p.send(Cmd::Button(button, pressed)),
+                            PointerEvent::Scroll { pixels } => p.send(Cmd::Scroll(pixels)),
+                        }
+                    }
+                }
+                Some(Control::Text(ops)) => {
+                    if keyboard.is_none() {
+                        match tokio::task::block_in_place(crate::vkbd::VirtualKeyboard::start) {
+                            Ok(k) => keyboard = Some(k),
+                            Err(e) => tracing::warn!("virtual keyboard: {e:#}"),
+                        }
+                    }
+                    if let Some(k) = &keyboard {
+                        k.type_ops(ops);
+                    }
+                }
                 Some(Control::Audio { on }) => {
                     if on && sound.is_none() {
                         match tokio::task::block_in_place(|| crate::sound::VirtualOutput::create(media.clone())) {
@@ -426,6 +463,11 @@ impl Monitors {
                 .map_or(mode.refresh_mhz, |m| mode.refresh_mhz.min(m)),
             ..mode
         }
+    }
+
+    /// The compositor output of a VR monitor.
+    fn output_name(&self, id: MonitorId) -> Option<String> {
+        self.slots.get(&id).map(|s| s.pipeline.output().0.clone())
     }
 
     fn count(&self) -> usize {

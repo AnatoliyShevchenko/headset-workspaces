@@ -81,6 +81,8 @@ pub enum Action {
     SetMic(bool),
     /// Desktop sound in the headset on / off.
     SetSound(bool),
+    /// Show the system keyboard (text to the desktop).
+    ShowKeyboard,
 }
 
 /// Distance steps and limits, metres.
@@ -360,6 +362,11 @@ impl Panel {
                 },
             },
         }
+    }
+
+    /// How far along `ray` it hits the panel (as shown), if it does.
+    pub fn hit_distance(&self, at: Placement, ray: Ray) -> Option<f32> {
+        hit(at, region(self.drawn_open), ray).map(|h| h.t)
     }
 
     pub fn is_open(&self) -> bool {
@@ -643,7 +650,7 @@ fn hit(at: Placement, r: Region, ray: Ray) -> Option<Hit> {
 
 /// A thin quad from the controller to the hit point, turned about the ray
 /// so that it faces up/back towards the user as much as it can.
-fn beam(ray: Ray, t: f32) -> Option<(xr::Posef, xr::Extent2Df)> {
+pub(crate) fn beam(ray: Ray, t: f32) -> Option<(xr::Posef, xr::Extent2Df)> {
     let x = ray.dir; // quad's width runs along the ray
     // Prefer the quad's normal pointing back along the user's view; any
     // vector not parallel to the ray will do to build a frame.
@@ -978,6 +985,9 @@ fn contents(ui: &mut egui::Ui, m: &Model, selected: &mut MonitorId, actions: &mu
                     if ui.button("Центрировать").clicked() {
                         actions.push(Action::Recenter);
                     }
+                    if ui.button("Клавиатура").clicked() {
+                        actions.push(Action::ShowKeyboard);
+                    }
                 });
                 ui.end_row();
             });
@@ -1034,7 +1044,7 @@ fn fingerprint(m: &Model, selected: MonitorId) -> String {
 
 // --- small vector maths -----------------------------------------------------
 
-fn add(a: xr::Vector3f, b: xr::Vector3f) -> xr::Vector3f {
+pub(crate) fn add(a: xr::Vector3f, b: xr::Vector3f) -> xr::Vector3f {
     xr::Vector3f {
         x: a.x + b.x,
         y: a.y + b.y,
@@ -1042,7 +1052,7 @@ fn add(a: xr::Vector3f, b: xr::Vector3f) -> xr::Vector3f {
     }
 }
 
-fn sub(a: xr::Vector3f, b: xr::Vector3f) -> xr::Vector3f {
+pub(crate) fn sub(a: xr::Vector3f, b: xr::Vector3f) -> xr::Vector3f {
     xr::Vector3f {
         x: a.x - b.x,
         y: a.y - b.y,
@@ -1050,7 +1060,7 @@ fn sub(a: xr::Vector3f, b: xr::Vector3f) -> xr::Vector3f {
     }
 }
 
-fn scale(a: xr::Vector3f, k: f32) -> xr::Vector3f {
+pub(crate) fn scale(a: xr::Vector3f, k: f32) -> xr::Vector3f {
     xr::Vector3f {
         x: a.x * k,
         y: a.y * k,
@@ -1058,7 +1068,7 @@ fn scale(a: xr::Vector3f, k: f32) -> xr::Vector3f {
     }
 }
 
-fn cross(a: xr::Vector3f, b: xr::Vector3f) -> xr::Vector3f {
+pub(crate) fn cross(a: xr::Vector3f, b: xr::Vector3f) -> xr::Vector3f {
     xr::Vector3f {
         x: a.y * b.z - a.z * b.y,
         y: a.z * b.x - a.x * b.z,
@@ -1066,12 +1076,12 @@ fn cross(a: xr::Vector3f, b: xr::Vector3f) -> xr::Vector3f {
     }
 }
 
-fn normalize(a: xr::Vector3f) -> Option<xr::Vector3f> {
+pub(crate) fn normalize(a: xr::Vector3f) -> Option<xr::Vector3f> {
     let len = (a.x * a.x + a.y * a.y + a.z * a.z).sqrt();
     (len > 1e-5).then(|| scale(a, 1.0 / len))
 }
 
-fn conj(q: xr::Quaternionf) -> xr::Quaternionf {
+pub(crate) fn conj(q: xr::Quaternionf) -> xr::Quaternionf {
     xr::Quaternionf {
         x: -q.x,
         y: -q.y,
@@ -1089,7 +1099,7 @@ fn mul(a: xr::Quaternionf, b: xr::Quaternionf) -> xr::Quaternionf {
     }
 }
 
-fn rot(q: xr::Quaternionf, v: xr::Vector3f) -> xr::Vector3f {
+pub(crate) fn rot(q: xr::Quaternionf, v: xr::Vector3f) -> xr::Vector3f {
     let r = crate::controls::rotate(q, [v.x, v.y, v.z]);
     xr::Vector3f {
         x: r[0],

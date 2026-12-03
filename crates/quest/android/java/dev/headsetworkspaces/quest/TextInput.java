@@ -1,0 +1,125 @@
+package dev.headsetworkspaces.quest;
+
+import android.app.Activity;
+import android.content.Context;
+import android.text.InputType;
+import android.view.KeyEvent;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.inputmethod.BaseInputConnection;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputConnection;
+import android.view.inputmethod.InputMethodManager;
+
+/**
+ * An invisible text field for the system keyboard (Gboard etc.).
+ *
+ * NativeActivity offers the keyboard a typeless field, so it sends only a
+ * few key events: no letters, no voice input, no suggestions. This view
+ * says "plain text" and forwards every edit to native code, which mirrors
+ * it on the desktop.
+ */
+public final class TextInput extends View {
+    /** Edit kinds for {@link #onEdit}. */
+    static final int COMMIT = 0, COMPOSING = 1, FINISH = 2, DELETE = 3, KEY = 4;
+
+    /** Implemented in Rust (registered at runtime). */
+    static native void onEdit(int kind, String text, int arg);
+
+    private static TextInput view;
+
+    private TextInput(Context context) {
+        super(context);
+        setFocusable(true);
+        setFocusableInTouchMode(true);
+    }
+
+    /** Shows the keyboard (creates the field on first use). */
+    public static void show(final Activity activity) {
+        activity.runOnUiThread(() -> {
+            if (view == null) {
+                view = new TextInput(activity);
+                activity.addContentView(view, new ViewGroup.LayoutParams(1, 1));
+            }
+            view.requestFocus();
+            InputMethodManager imm =
+                    (InputMethodManager) activity.getSystemService(Context.INPUT_METHOD_SERVICE);
+            imm.restartInput(view);
+            imm.showSoftInput(view, 0);
+        });
+    }
+
+    public static void hide(final Activity activity) {
+        activity.runOnUiThread(() -> {
+            if (view != null) {
+                InputMethodManager imm =
+                        (InputMethodManager) activity.getSystemService(Context.INPUT_METHOD_SERVICE);
+                imm.hideSoftInputFromWindow(view.getWindowToken(), 0);
+            }
+        });
+    }
+
+    @Override
+    public boolean onCheckIsTextEditor() {
+        return true;
+    }
+
+    @Override
+    public InputConnection onCreateInputConnection(EditorInfo out) {
+        out.inputType = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_AUTO_CORRECT;
+        out.imeOptions = EditorInfo.IME_FLAG_NO_FULLSCREEN
+                | EditorInfo.IME_FLAG_NO_EXTRACT_UI
+                | EditorInfo.IME_ACTION_NONE;
+        return new Connection(this);
+    }
+
+    /** Forwards edits; keeps no text of its own (the desktop has it). */
+    private static final class Connection extends BaseInputConnection {
+        Connection(View v) {
+            super(v, false);
+        }
+
+        @Override
+        public boolean commitText(CharSequence text, int newCursorPosition) {
+            onEdit(COMMIT, text.toString(), 0);
+            return true;
+        }
+
+        @Override
+        public boolean setComposingText(CharSequence text, int newCursorPosition) {
+            onEdit(COMPOSING, text.toString(), 0);
+            return true;
+        }
+
+        @Override
+        public boolean finishComposingText() {
+            onEdit(FINISH, "", 0);
+            return true;
+        }
+
+        @Override
+        public boolean deleteSurroundingText(int before, int after) {
+            if (before > 0) onEdit(DELETE, "", before);
+            if (after > 0) onEdit(DELETE, "", -after);
+            return true;
+        }
+
+        @Override
+        public boolean sendKeyEvent(KeyEvent event) {
+            if (event.getAction() == KeyEvent.ACTION_DOWN) {
+                onEdit(KEY, "", event.getKeyCode());
+            }
+            return true;
+        }
+
+        @Override
+        public CharSequence getTextBeforeCursor(int n, int flags) {
+            return "";
+        }
+
+        @Override
+        public CharSequence getTextAfterCursor(int n, int flags) {
+            return "";
+        }
+    }
+}

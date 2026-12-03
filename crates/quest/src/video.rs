@@ -226,6 +226,16 @@ impl Video {
         let _ = self.commands.send(Control::Mic { on });
     }
 
+    /// The controller ray as a mouse.
+    pub fn send_pointer(&self, ev: headset_workspaces_protocol::PointerEvent) {
+        let _ = self.commands.send(Control::Pointer(ev));
+    }
+
+    /// Text from the headset keyboard, to type on the desktop.
+    pub fn send_text(&self, ops: Vec<headset_workspaces_protocol::TextOp>) {
+        let _ = self.commands.send(Control::Text(ops));
+    }
+
     /// Asks the server for the desktop sound (or stops it).
     pub fn set_sound(&self, on: bool) {
         self.sound_on.store(on, Ordering::SeqCst);

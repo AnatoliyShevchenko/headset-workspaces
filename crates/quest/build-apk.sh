@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Builds, packages and (with --install) installs the Quest client APK.
-# No Gradle: cargo-ndk → aapt2 link → add .so files → zipalign → apksigner.
+# No Gradle: cargo-ndk → javac + d8 (one small Java class) → aapt2 link →
+# add .so files and classes.dex → zipalign → apksigner.
 #
 #   crates/quest/build-apk.sh [--debug] [--install] [--run]
 set -euo pipefail
@@ -50,8 +51,16 @@ rm -rf "$stage" && mkdir -p "$stage/lib/arm64-v8a"
 cp "$ROOT/target/aarch64-linux-android/$PROFILE/libheadset_workspaces_quest.so" "$stage/lib/arm64-v8a/"
 cp "$loader" "$stage/lib/arm64-v8a/"
 
+# Java: the text field for the system keyboard (TextInput.java).
+classes="$OUT/classes"
+rm -rf "$classes" && mkdir -p "$classes"
+javac --release 11 -classpath "$PLATFORM_JAR" -d "$classes" \
+  $(find "$QUEST/android/java" -name '*.java') 2>&1 | grep -v '^warning: \[options\]' || true
+"$BT/d8" --min-api 32 --lib "$PLATFORM_JAR" --output "$stage" $(find "$classes" -name '*.class')
+
 "$BT/aapt2" link -o "$OUT/unaligned.apk" --manifest "$QUEST/android/AndroidManifest.xml" -I "$PLATFORM_JAR"
 (cd "$stage" && zip -q -r -0 "$OUT/unaligned.apk" lib)   # stored: loaded in place
+(cd "$stage" && zip -q "$OUT/unaligned.apk" classes.dex)
 "$BT/zipalign" -f -p 16 "$OUT/unaligned.apk" "$OUT/aligned.apk"
 
 keystore="$HOME/.android/debug.keystore"

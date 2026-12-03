@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent};
 use khronos_egl as egl;
-use log::{error, info, warn};
+use log::{debug, error, info, warn};
 use openxr as xr;
 use std::collections::BTreeMap;
 
@@ -237,6 +237,14 @@ fn run(app: &AndroidApp) -> Res<()> {
     let mut mic_wanted = false;
     let mut visible_now = false;
     let mut mic_checked = std::time::Instant::now();
+    // The controller ray as a mouse on the monitors.
+    let mut ray_mouse = crate::raymouse::RayMouse::default();
+    let mut last_frame = std::time::Instant::now();
+    // The system keyboard (Gboard…) as a desktop keyboard.
+    let mut keyboard = jni_env(app)
+        .and_then(|env| crate::text::Keyboard::new(app, env))
+        .inspect_err(|e| warn!("system keyboard unavailable: {e}"))
+        .ok();
     // Desktop sound: plays while wanted and visible.
     let mut speaker: Option<crate::speaker::Speaker> = None;
     if choice.sound
@@ -441,6 +449,25 @@ fn run(app: &AndroidApp) -> Res<()> {
             Default::default()
         };
         drop(model);
+        // The ray as a mouse where it doesn't point at the panel.
+        let dt = last_frame.elapsed().as_secs_f32().min(0.1);
+        last_frame = std::time::Instant::now();
+        let panel_t = [0, 1].map(|h| {
+            input.pointers[h]
+                .ray
+                .and_then(|r| panel.hit_distance(panel_at, r))
+        });
+        let (mouse_events, mouse_beam) = if state.should_render {
+            ray_mouse.update(&input.pointers, &placed, geometry.curve, panel_t, dt)
+        } else {
+            Default::default()
+        };
+        if let Some(v) = &video {
+            for ev in mouse_events {
+                v.send_pointer(ev);
+            }
+        }
+        let mouse_beam = mouse_beam.and_then(|(r, t)| ctl_panel::beam(r, t));
         let mut toggle_passthrough = input.toggle_passthrough;
         let mut recenter = false;
         let mut set_mode = None;
@@ -466,6 +493,15 @@ fn run(app: &AndroidApp) -> Res<()> {
                 Action::RemoveMonitor(id) => remove_monitor = Some(id),
                 Action::SetPassthrough(on) => toggle_passthrough |= on != mixed_reality,
                 Action::Recenter => recenter = true,
+                Action::ShowKeyboard => {
+                    if let Some(k) = keyboard.as_mut()
+                        && let Ok(env) = jni_env(app)
+                    {
+                        let show = !k.is_shown();
+                        info!("system keyboard {}", if show { "on" } else { "off" });
+                        k.set_shown(app, env, show);
+                    }
+                }
                 Action::SetSound(on) => {
                     choice.sound = on;
                     if let Some(v) = &video {
@@ -520,6 +556,15 @@ fn run(app: &AndroidApp) -> Res<()> {
             match crate::speaker::Speaker::start(v.jitter()) {
                 Ok(s) => speaker = Some(s),
                 Err(e) => warn!("{e}"),
+            }
+        }
+        if let Some(k) = keyboard.as_mut() {
+            let ops = k.poll();
+            if !ops.is_empty() {
+                debug!("type {ops:?}");
+                if let Some(v) = &video {
+                    v.send_text(ops);
+                }
             }
         }
         // Capture only while wanted and visible (the system shows the mic
@@ -710,6 +755,10 @@ fn run(app: &AndroidApp) -> Res<()> {
             .map(|b| panel.beam_layer(b, &space));
         layers.extend(panel_layer.iter().map(|l| &**l));
         layers.extend(beam_layer.iter().map(|l| &**l));
+        let mouse_beam_layer = mouse_beam
+            .filter(|_| state.should_render)
+            .map(|b| panel.beam_layer(b, &space));
+        layers.extend(mouse_beam_layer.iter().map(|l| &**l));
         frame_stream
             .end(
                 state.predicted_display_time,

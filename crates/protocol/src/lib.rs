@@ -9,12 +9,12 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 pub mod video;
 
 /// Bumped on every incompatible change; checked in the handshake.
-pub const PROTOCOL_VERSION: u32 = 7;
+pub const PROTOCOL_VERSION: u32 = 10;
 
 /// QUIC ALPN identifier.
 /// Carries the protocol version, so a mismatched peer fails the TLS
 /// handshake instead of misparsing messages (keep in sync, see test).
-pub const ALPN: &[u8] = b"headset-workspaces/7";
+pub const ALPN: &[u8] = b"headset-workspaces/10";
 
 /// Default server UDP port.
 pub const DEFAULT_PORT: u16 = 47800;
@@ -77,7 +77,7 @@ pub struct StreamConfig {
 }
 
 /// Reliable, ordered channel (both directions).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Control {
     Hello {
         protocol_version: u32,
@@ -143,6 +143,11 @@ pub enum Control {
     Audio {
         on: bool,
     },
+    /// Client → server: text typed on the headset's system keyboard, to be
+    /// typed into the focused window (layout-independent).
+    Text(Vec<TextOp>),
+    /// Client → server: the controller ray as a mouse.
+    Pointer(PointerEvent),
     /// Client app lost or regained XR focus (TZ §7.5).
     ClientFocus {
         focused: bool,
@@ -166,6 +171,56 @@ pub enum Control {
         hotspot_y: u32,
         rgba: Vec<u8>,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum PointerEvent {
+    /// Absolute position on a VR monitor, 0…1 from its top left.
+    Move {
+        monitor: MonitorId,
+        x: f32,
+        y: f32,
+    },
+    Button {
+        button: MouseButton,
+        pressed: bool,
+    },
+    /// Smooth scrolling, pixels, positive = down.
+    Scroll {
+        pixels: f32,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MouseButton {
+    Left,
+    Right,
+    Middle,
+}
+
+/// One step of typing on the desktop.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TextOp {
+    /// Type these characters (any script, emoji; `\n` = Enter).
+    Type(String),
+    /// Delete this many characters before the cursor (BackSpace).
+    Backspace(u32),
+    /// … after the cursor (Delete).
+    Delete(u32),
+    Key(TextKey),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TextKey {
+    Enter,
+    Tab,
+    Escape,
+    Left,
+    Right,
+    Up,
+    Down,
+    Home,
+    End,
 }
 
 /// Unreliable datagrams.

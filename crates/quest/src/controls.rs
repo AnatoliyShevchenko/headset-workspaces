@@ -12,7 +12,10 @@
 //!   picking the controllers up.
 //!
 //! Either hand: point at the control panel and pull the trigger; ≡ (left
-//! menu button) hides / shows it.
+//! menu button) folds / unfolds it. With the index finger on the trigger,
+//! the ray is a mouse on the monitors: trigger = left button, grip +
+//! trigger = right button, stick up/down = scrolling (faster the further
+//! it's pushed).
 //!
 //! Every action is confirmed by a short vibration.
 
@@ -32,6 +35,8 @@ pub struct Controls {
     aim: [xr::Action<xr::Posef>; 2],
     aim_space: [xr::Space; 2],
     trigger: [xr::Action<bool>; 2],
+    touch: [xr::Action<bool>; 2],
+    stick_y: [xr::Action<f32>; 2],
     menu: xr::Action<bool>,
     /// Since when grip + Y is held, and whether that hold already fired.
     y_hold: std::cell::Cell<(Option<std::time::Instant>, bool)>,
@@ -54,6 +59,12 @@ pub struct Pointer {
     pub ray: Option<Ray>,
     /// Trigger held.
     pub trigger: bool,
+    /// Index finger on the trigger (capacitive): the hand is pointing.
+    pub touch: bool,
+    /// Grip held (trigger + grip = right mouse button).
+    pub grip: bool,
+    /// Thumbstick up/down, −1…1 (up positive).
+    pub stick_y: f32,
 }
 
 /// Button presses since the last poll.
@@ -110,6 +121,18 @@ impl Controls {
             action("trigger_right", "Right trigger")?,
         ];
         let menu = action("toggle_panel", "Show / hide the panel")?;
+        let touch = [
+            action("touch_left", "Left index on trigger")?,
+            action("touch_right", "Right index on trigger")?,
+        ];
+        let axis = |name: &str, label: &str| {
+            set.create_action::<f32>(name, label, &[])
+                .map_err(err("create axis action"))
+        };
+        let stick_y = [
+            axis("stick_y_left", "Left stick Y")?,
+            axis("stick_y_right", "Right stick Y")?,
+        ];
 
         let path = |p: &str| instance.string_to_path(p).map_err(err("string_to_path"));
         instance
@@ -130,6 +153,10 @@ impl Controls {
                     xr::Binding::new(&aim[1], path("/user/hand/right/input/aim/pose")?),
                     xr::Binding::new(&trigger[0], path("/user/hand/left/input/trigger/value")?),
                     xr::Binding::new(&trigger[1], path("/user/hand/right/input/trigger/value")?),
+                    xr::Binding::new(&touch[0], path("/user/hand/left/input/trigger/touch")?),
+                    xr::Binding::new(&touch[1], path("/user/hand/right/input/trigger/touch")?),
+                    xr::Binding::new(&stick_y[0], path("/user/hand/left/input/thumbstick/y")?),
+                    xr::Binding::new(&stick_y[1], path("/user/hand/right/input/thumbstick/y")?),
                     xr::Binding::new(&menu, path("/user/hand/left/input/menu/click")?),
                 ],
             )
@@ -155,6 +182,8 @@ impl Controls {
             aim,
             aim_space,
             trigger,
+            touch,
+            stick_y,
             menu,
             y_hold: Default::default(),
         })
@@ -199,6 +228,12 @@ impl Controls {
         let mut pointers = [Pointer::default(); 2];
         for (i, p) in pointers.iter_mut().enumerate() {
             p.trigger = held(&self.trigger[i])?;
+            p.touch = held(&self.touch[i])?;
+            p.grip = [left_held, right_held][i];
+            let s = self.stick_y[i]
+                .state(session, xr::Path::NULL)
+                .map_err(err("stick state"))?;
+            p.stick_y = if s.is_active { s.current_state } else { 0.0 };
             let active = self.aim[i]
                 .is_active(session, xr::Path::NULL)
                 .map_err(err("aim active"))?;

@@ -11,6 +11,8 @@
     <uses-feature android:glEsVersion="0x00030002" android:required="true" />
     <!-- mixed reality: the room from the headset cameras behind the monitor -->
     <uses-feature android:name="com.oculus.feature.PASSTHROUGH" android:required="true" />
+    <!-- the system keyboard over the immersive app (text input to the desktop) -->
+    <uses-feature android:name="oculus.software.overlay_keyboard" android:required="false" />
 
     <!-- streaming from the server -->
     <uses-permission android:name="android.permission.INTERNET" />
@@ -28,7 +30,7 @@
 
     <application
         android:label="headset-workspaces"
-        android:hasCode="false"
+        android:hasCode="true"
         android:allowBackup="false">
 
         <meta-data android:name="com.oculus.supportedDevices" android:value="quest3|quest3s" />
