@@ -3,7 +3,8 @@
 //! (`adb push`). Read once at start.
 //!
 //! ```text
-//! server=192.168.1.134        # HOST[:PORT]; without it a test pattern is shown
+//! server=192.168.1.134, 100.94.59.39   # HOST[:PORT], tried in order (e.g. LAN, then Tailscale);
+//!                                       # without it a test pattern is shown
 //! token=…                     # `headset-workspaces-server token`
 //! filter=ss-quality           # none | ss | ss-quality | sharp | sharp-quality | auto, comma-separated
 //! width=1.6                   # monitor width, metres
@@ -20,7 +21,8 @@ use log::warn;
 use openxr::sys::CompositionLayerSettingsFlagsFB as Flags;
 
 pub struct Server {
-    pub address: String,
+    /// Tried in order until one answers (e.g. LAN first, then Tailscale).
+    pub addresses: Vec<String>,
     pub token: String,
 }
 
@@ -82,10 +84,20 @@ impl Config {
             }
         }
         let server = match (address, token) {
-            (Some(address), Some(token)) => Some(Server { address, token }),
+            (Some(address), Some(token)) => Some(Server {
+                addresses: address
+                    .split(',')
+                    .map(|a| a.trim().to_owned())
+                    .filter(|a| !a.is_empty())
+                    .collect(),
+                token,
+            }),
             (None, None) => None,
             _ => bail!("config needs both server= and token="),
         };
+        if server.as_ref().is_some_and(|s| s.addresses.is_empty()) {
+            bail!("server= has no address");
+        }
         Ok(Self {
             server,
             filter: parse_filter(&filter)?,

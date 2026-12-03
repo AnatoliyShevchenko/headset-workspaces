@@ -19,16 +19,19 @@ impl PhysicalOff {
     /// Disables every enabled non-virtual output. Blocking (IPC).
     pub fn disable_all() -> Result<Self> {
         let backend = HyprlandBackend::connect()?;
-        let workspaces = backend
-            .workspaces()?
-            .into_iter()
-            .map(|w| (w.id, w.output))
-            .collect();
         let targets: Vec<OutputName> = backend
             .outputs()?
             .into_iter()
             .filter(|o| o.enabled && !o.virtual_output)
             .map(|o| o.name)
+            .collect();
+        // Only what lived on these outputs: the VR monitors' workspaces are
+        // the session's business (and those monitors are gone by then).
+        let workspaces = backend
+            .workspaces()?
+            .into_iter()
+            .filter(|w| targets.contains(&w.output))
+            .map(|w| (w.id, w.output))
             .collect();
         let mut this = Self {
             backend,
@@ -76,7 +79,7 @@ impl Drop for PhysicalOff {
             if existing.contains(ws)
                 && let Err(e) = self.backend.move_workspace(*ws, output)
             {
-                tracing::warn!("move workspace {} back to {}: {e:#}", ws.0, output.0);
+                tracing::debug!("move workspace {} back to {}: {e:#}", ws.0, output.0);
             }
         }
     }

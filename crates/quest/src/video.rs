@@ -275,6 +275,9 @@ fn network_loop(
         Ok(rt) => rt,
         Err(e) => return error!("tokio: {e}"),
     };
+    // Which configured address to try next: back to the first after a
+    // session that ended normally, on to the next after a failure.
+    let mut next = 0usize;
     while !stop.load(Ordering::SeqCst) {
         if !active.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_millis(100));
@@ -282,9 +285,10 @@ fn network_loop(
         }
         // Commands from before a disconnect (e.g. a mode switch) are stale.
         while outgoing.try_recv().is_ok() {}
+        let address = cfg.addresses[next % cfg.addresses.len().max(1)].clone();
         let result = (|| -> Result<()> {
             let client = ClientConfig {
-                server: resolve(&cfg.address)?,
+                server: resolve(&address)?,
                 token: cfg.token.clone(),
                 capabilities: Capabilities {
                     decoders: vec![Codec::Hevc],
@@ -317,8 +321,14 @@ fn network_loop(
             }))
         })();
         match result {
-            Ok(()) => info!("session ended"),
-            Err(e) => warn!("session: {e:#}"),
+            Ok(()) => {
+                info!("session with {address} ended");
+                next = 0;
+            }
+            Err(e) => {
+                warn!("{address}: {e:#}");
+                next += 1;
+            }
         }
         if !stop.load(Ordering::SeqCst) && active.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_secs(1)); // then reconnect

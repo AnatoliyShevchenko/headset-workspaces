@@ -170,7 +170,7 @@ fn run(app: &AndroidApp) -> Res<()> {
     let mut monitors: BTreeMap<MonitorId, Monitor> = BTreeMap::new();
     let mut video = match client_cfg.server {
         Some(cfg) => {
-            info!("streaming from {}", cfg.address);
+            info!("streaming from {}", cfg.addresses.join(" or "));
             Some(crate::video::Video::start(cfg).map_err(|e| format!("{e:#}"))?)
         }
         None => {

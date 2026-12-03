@@ -7,7 +7,9 @@
 //! - grip + thumbstick click: toggle mixed reality (passthrough) / black void.
 //!
 //! Left hand:
-//! - grip + X: add a monitor; grip + Y: remove the one you look at (not VR-1).
+//! - grip + X: add a monitor; grip + hold Y (½ s): remove the one you look
+//!   at (not VR-1) — a hold, because grip + Y happens by accident when
+//!   picking the controllers up.
 //!
 //! Every action is confirmed by a short vibration.
 
@@ -23,7 +25,12 @@ pub struct Controls {
     x: xr::Action<bool>,
     y: xr::Action<bool>,
     haptic: xr::Action<xr::Haptic>,
+    /// Since when grip + Y is held, and whether that hold already fired.
+    y_hold: std::cell::Cell<(Option<std::time::Instant>, bool)>,
 }
+
+/// How long grip + Y must be held to remove a monitor.
+const REMOVE_HOLD: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// Button presses since the last poll.
 #[derive(Debug, Default, Clone, Copy)]
@@ -95,6 +102,7 @@ impl Controls {
             x,
             y,
             haptic,
+            y_hold: Default::default(),
         })
     }
 
@@ -118,13 +126,24 @@ impl Controls {
         };
         let (right_held, left_held) = (held(&self.right_grip)?, held(&self.left_grip)?);
         let stick = pressed(&self.stick)?;
+        // Remove fires once per hold, after REMOVE_HOLD.
+        let remove = if left_held && held(&self.y)? {
+            let (since, fired) = self.y_hold.get();
+            let since = since.unwrap_or_else(std::time::Instant::now);
+            let fire = !fired && since.elapsed() >= REMOVE_HOLD;
+            self.y_hold.set((Some(since), fired || fire));
+            fire
+        } else {
+            self.y_hold.set((None, false));
+            false
+        };
         Ok(Input {
             next_mode: right_held && pressed(&self.a)?,
             prev_mode: right_held && pressed(&self.b)?,
             recenter: !right_held && stick,
             toggle_passthrough: right_held && stick,
             add_monitor: left_held && pressed(&self.x)?,
-            remove_monitor: left_held && pressed(&self.y)?,
+            remove_monitor: remove,
         })
     }
 
