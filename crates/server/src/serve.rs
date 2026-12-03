@@ -460,9 +460,10 @@ impl Monitors {
         right.sort_by_key(|(_, old, _)| -old);
         left.sort_by_key(|(_, old, _)| *old);
         for (id, _, pos) in right.into_iter().chain(left) {
+            let mode = self.effective(self.slots[&id].mode);
             let slot = self.slots.get_mut(&id).expect("present");
             self.backend
-                .configure_output(slot.pipeline.output(), slot.mode, pos, slot.scale)?;
+                .configure_output(slot.pipeline.output(), mode, pos, slot.scale)?;
             if let Some(st) = slot.started.as_mut() {
                 st.position = pos;
             }
