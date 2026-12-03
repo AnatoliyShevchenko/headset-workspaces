@@ -41,6 +41,9 @@ fn main() -> Result<()> {
             max_monitors: 3,
             audio: false,
             mic: false,
+            max_kbps: 0,
+            max_refresh_mhz: 0,
+            reliable_video: false,
         },
     };
 

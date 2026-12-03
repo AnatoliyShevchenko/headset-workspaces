@@ -8,7 +8,9 @@ use std::time::Duration;
 use anyhow::{Result, bail};
 use headset_workspaces_protocol::video::packetize;
 use headset_workspaces_protocol::{Control, MonitorId, MonitorInfo, PROTOCOL_VERSION};
-use headset_workspaces_transport::{ControlReceiver, ControlSender, MediaChannel, Server, Session};
+use headset_workspaces_transport::{
+    ControlReceiver, ControlSender, MediaChannel, ReliableSender, Server, Session,
+};
 use tokio::sync::mpsc;
 
 use crate::backend::{CompositorBackend, Mode, Position, WorkspaceId, hyprland::HyprlandBackend};
@@ -68,7 +70,7 @@ async fn reject(ctl_tx: &mut ControlSender, reason: &str) -> Result<()> {
 async fn run_session(session: Session, cfg: &ServeConfig, token: &str) -> Result<()> {
     let (media, mut ctl_tx, mut ctl_rx) = session.split();
 
-    let client_max = match tokio::time::timeout(Duration::from_secs(5), ctl_rx.recv()).await {
+    let caps = match tokio::time::timeout(Duration::from_secs(5), ctl_rx.recv()).await {
         Ok(Ok(Some(Control::Hello {
             protocol_version,
             token: given,
@@ -90,7 +92,7 @@ async fn run_session(session: Session, cfg: &ServeConfig, token: &str) -> Result
                     server_time: now_us(),
                 })
                 .await?;
-            capabilities.max_monitors
+            capabilities
         }
         Ok(Ok(other)) => bail!("expected Hello, got {other:?}"),
         Ok(Err(e)) => return Err(e),
@@ -99,11 +101,25 @@ async fn run_session(session: Session, cfg: &ServeConfig, token: &str) -> Result
 
     // Small queue per monitor: if the network can't keep up we'd rather
     // drop (→ IDR) than let latency pile up (TZ §6).
-    let max = cfg.max_monitors.min(client_max).max(1);
+    let max = cfg.max_monitors.min(caps.max_monitors).max(1);
+    // Economy mode: the client says what its link can take.
+    let mut defaults = cfg.monitor.clone();
+    if caps.max_kbps > 0 && caps.max_kbps < defaults.peak_kbps {
+        defaults.peak_kbps = caps.max_kbps;
+    }
+    let max_refresh_mhz = (caps.max_refresh_mhz > 0).then_some(caps.max_refresh_mhz);
+    if caps.max_kbps > 0 || max_refresh_mhz.is_some() {
+        tracing::info!(
+            "economy: peak {} kbps, refresh ≤ {} Hz",
+            defaults.peak_kbps,
+            max_refresh_mhz.map_or(0, |r| r / 1000)
+        );
+    }
     let (tx, rx) = mpsc::channel(2 * max as usize);
     let (layouts_tx, layouts) = mpsc::unbounded_channel();
-    let mut monitors =
-        tokio::task::block_in_place(|| Monitors::new(cfg.monitor.clone(), max, tx, layouts_tx))?;
+    let mut monitors = tokio::task::block_in_place(|| {
+        Monitors::new(defaults, max, max_refresh_mhz, tx, layouts_tx)
+    })?;
     // Last session's monitors (VR-1 at least).
     tokio::task::block_in_place(|| monitors.restore())?;
     // Only once the VR monitors exist, so the desktop always has a monitor.
@@ -123,7 +139,22 @@ async fn run_session(session: Session, cfg: &ServeConfig, token: &str) -> Result
         tracing::warn!("restoring workspaces: {e:#}");
     }
 
-    let result = stream(&media, &mut ctl_tx, &mut ctl_rx, &mut monitors, rx, layouts).await;
+    let frames = if caps.reliable_video {
+        tracing::info!("video on a reliable stream");
+        let out = media.open_reliable().await?;
+        Frames::Reliable(AbortOnDrop(tokio::spawn(send_reliable(out, rx))))
+    } else {
+        Frames::Datagrams(rx)
+    };
+    let result = stream(
+        &media,
+        &mut ctl_tx,
+        &mut ctl_rx,
+        &mut monitors,
+        frames,
+        layouts,
+    )
+    .await;
     // Every exit path ends here (TZ §4.2): remember where the workspaces
     // are, physical monitors back on (and workspaces back) first, then the
     // VR monitors go — joining pipelines can take a frame, so off the
@@ -139,17 +170,87 @@ async fn run_session(session: Session, cfg: &ServeConfig, token: &str) -> Result
     result
 }
 
+/// Where encoded frames go.
+enum Frames {
+    /// Packetized into datagrams by the session loop (LAN).
+    Datagrams(mpsc::Receiver<EncodedFrame>),
+    /// Whole frames written by their own task; while the link is full it
+    /// stops reading, the queue fills and the pipelines skip frames.
+    Reliable(AbortOnDrop),
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<Result<()>>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Sent frames and bytes, logged every 5 s.
+struct SendStats {
+    frames: u64,
+    bytes: u64,
+    since: tokio::time::Instant,
+}
+
+impl SendStats {
+    fn new() -> Self {
+        Self {
+            frames: 0,
+            bytes: 0,
+            since: tokio::time::Instant::now(),
+        }
+    }
+
+    fn add(&mut self, bytes: usize, what: impl FnOnce() -> String) {
+        self.frames += 1;
+        self.bytes += bytes as u64;
+        let secs = self.since.elapsed().as_secs_f64();
+        if secs >= 5.0 {
+            tracing::info!(
+                "sent {:.1} fps, {:.2} Mbit/s, {}",
+                self.frames as f64 / secs,
+                self.bytes as f64 * 8.0 / secs / 1e6,
+                what()
+            );
+            *self = Self::new();
+        }
+    }
+}
+
+async fn send_reliable(
+    mut out: ReliableSender,
+    mut rx: mpsc::Receiver<EncodedFrame>,
+) -> Result<()> {
+    let mut frame_ids: HashMap<MonitorId, u32> = HashMap::new();
+    let mut stats = SendStats::new();
+    while let Some(f) = rx.recv().await {
+        let id = frame_ids.entry(f.monitor).or_insert(0);
+        // One message per frame: nothing is lost, so no need to split.
+        for m in packetize(f.monitor, *id, f.timestamp_us, f.key, &f.data, usize::MAX) {
+            out.send(&m).await?;
+        }
+        *id = id.wrapping_add(1);
+        stats.add(f.data.len(), || "reliable stream".into());
+    }
+    Ok(())
+}
+
 async fn stream(
     media: &MediaChannel,
     ctl_tx: &mut ControlSender,
     ctl_rx: &mut ControlReceiver,
     monitors: &mut Monitors,
-    mut rx: mpsc::Receiver<EncodedFrame>,
+    frames: Frames,
     mut layouts: mpsc::UnboundedReceiver<Started>,
 ) -> Result<()> {
     let mut frame_ids: HashMap<MonitorId, u32> = HashMap::new();
-    let (mut sent_frames, mut sent_bytes, mut last_report) =
-        (0u64, 0u64, tokio::time::Instant::now());
+    let mut stats = SendStats::new();
+    let (mut rx, mut writer) = match frames {
+        Frames::Datagrams(rx) => (Some(rx), None),
+        Frames::Reliable(w) => (None, Some(w)),
+    };
     loop {
         tokio::select! {
             // Listed first: a new Layout must reach the client before frames
@@ -168,7 +269,11 @@ async fn stream(
                     Err(e) => tracing::warn!("rearrange monitors: {e:#}"),
                 }
             }
-            frame = rx.recv() => {
+            r = async { (&mut writer.as_mut().expect("guarded").0).await }, if writer.is_some() => {
+                r??;
+                bail!("video pipelines stopped");
+            }
+            frame = async { rx.as_mut().expect("guarded").recv().await }, if rx.is_some() => {
                 let Some(f) = frame else { bail!("video pipelines stopped") };
                 let max = media.max_datagram();
                 let id = frame_ids.entry(f.monitor).or_insert(0);
@@ -176,19 +281,11 @@ async fn stream(
                     media.send(&m)?;
                 }
                 *id = id.wrapping_add(1);
-                sent_frames += 1;
-                sent_bytes += f.data.len() as u64;
-                if last_report.elapsed() >= Duration::from_secs(5) {
-                    let secs = last_report.elapsed().as_secs_f64();
-                    tracing::info!(
-                        "sent {:.1} fps ({} monitors), {:.2} Mbit/s, rtt {:.1} ms",
-                        sent_frames as f64 / secs,
-                        monitors.count(),
-                        sent_bytes as f64 * 8.0 / secs / 1e6,
-                        media.rtt().as_secs_f64() * 1e3
-                    );
-                    (sent_frames, sent_bytes, last_report) = (0, 0, tokio::time::Instant::now());
-                }
+                stats.add(f.data.len(), || format!(
+                    "{} monitors, rtt {:.1} ms",
+                    monitors.count(),
+                    media.rtt().as_secs_f64() * 1e3
+                ));
             }
             msg = ctl_rx.recv() => match msg? {
                 Some(Control::RecoveryRequest { monitor_id }) => monitors.request_idr(monitor_id),
@@ -236,6 +333,9 @@ async fn stream(
 struct Monitors {
     defaults: MonitorDefaults,
     max: u8,
+    /// Client's refresh ceiling (economy mode). Slots keep the mode asked
+    /// for, so it is remembered; only the compositor and encoder get less.
+    max_refresh_mhz: Option<u32>,
     /// Left edge of the VR group (right edge of the physical monitors).
     base_x: i32,
     slots: BTreeMap<MonitorId, Slot>,
@@ -263,6 +363,7 @@ impl Monitors {
     fn new(
         defaults: MonitorDefaults,
         max: u8,
+        max_refresh_mhz: Option<u32>,
         frames: mpsc::Sender<EncodedFrame>,
         layouts: mpsc::UnboundedSender<Started>,
     ) -> Result<Self> {
@@ -277,6 +378,7 @@ impl Monitors {
         Ok(Self {
             defaults,
             max,
+            max_refresh_mhz,
             base_x,
             slots: BTreeMap::new(),
             frames,
@@ -285,6 +387,16 @@ impl Monitors {
             deferred: None,
             state: State::load(),
         })
+    }
+
+    /// The mode as actually run: within the client's refresh ceiling.
+    fn effective(&self, mode: Mode) -> Mode {
+        Mode {
+            refresh_mhz: self
+                .max_refresh_mhz
+                .map_or(mode.refresh_mhz, |m| mode.refresh_mhz.min(m)),
+            ..mode
+        }
     }
 
     fn count(&self) -> usize {
@@ -387,7 +499,7 @@ impl Monitors {
         let cfg = PipelineConfig {
             id,
             position: target[&id],
-            mode,
+            mode: self.effective(mode),
             scale,
             peak_kbps: self.defaults.peak_kbps,
             quality: self.defaults.quality,
@@ -425,10 +537,15 @@ impl Monitors {
 
     /// Changes a slot's mode in place. Growing: neighbours make room first.
     /// Shrinking: they close the gap once it has actually shrunk (`started`).
-    fn set_mode(&mut self, id: MonitorId, mode: Mode, scale: f64) -> Result<()> {
+    fn set_mode(&mut self, id: MonitorId, mut mode: Mode, scale: f64) -> Result<()> {
         let Some(slot) = self.slots.get(&id) else {
             bail!("no VR-{}", id.0 + 1)
         };
+        // The client echoes the refresh from the layout, which is capped in
+        // economy mode: keep remembering the uncapped one.
+        if mode.refresh_mhz == self.effective(slot.mode).refresh_mhz {
+            mode.refresh_mhz = slot.mode.refresh_mhz;
+        }
         let grows = Self::logical_width(mode, scale) > Self::logical_width(slot.mode, slot.scale);
         let mut members = self.members();
         if let Some(m) = members.iter_mut().find(|m| m.0 == id) {
@@ -442,8 +559,10 @@ impl Monitors {
         }
         let slot = self.slots.get_mut(&id).expect("present");
         (slot.mode, slot.scale, slot.position) = (mode, scale, target[&id]);
+        let effective = self.effective(mode);
+        let slot = self.slots.get_mut(&id).expect("present");
         slot.pipeline
-            .request_reconfigure(mode, scale, slot.position);
+            .request_reconfigure(effective, scale, slot.position);
         self.save_monitors();
         Ok(())
     }

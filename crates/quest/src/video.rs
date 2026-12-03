@@ -25,6 +25,9 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 /// With the server's keep-alive the stream never pauses (60 fps even on a
 /// static screen), so a second without frames means the stream is gone.
 const STALE_AFTER: Duration = Duration::from_secs(1);
+/// Over a slow relayed link (economy mode) pauses of a second are normal:
+/// keep showing the last frame longer.
+const STALE_AFTER_SLOW: Duration = Duration::from_secs(5);
 
 /// VR monitors this client can show (the server may allow fewer).
 pub const MAX_MONITORS: u8 = 3;
@@ -39,6 +42,8 @@ pub struct Video {
     /// connected. Otherwise the server would keep the physical monitors
     /// off for a headset lying on the table (TZ §7.5).
     active: Arc<AtomicBool>,
+    /// The current session is in economy mode (slow link).
+    slow: Arc<AtomicBool>,
     network: Option<JoinHandle<()>>,
     decoders: HashMap<MonitorId, Decoder>,
     /// Where the network thread sends each monitor's frames.
@@ -118,15 +123,20 @@ impl Video {
         let (layout_tx, layout) = sync_channel::<Vec<MonitorInfo>>(8);
         let (commands, outgoing) = unbounded_channel();
         let active = Arc::new(AtomicBool::new(false));
+        let slow = Arc::new(AtomicBool::new(false));
         let network = {
-            let (stop, routes, active_net) = (stop.clone(), routes.clone(), active.clone());
+            let (stop, routes) = (stop.clone(), routes.clone());
+            let (active, slow) = (active.clone(), slow.clone());
             std::thread::Builder::new()
                 .name("network".into())
-                .spawn(move || network_loop(cfg, routes, layout_tx, outgoing, &stop, &active_net))?
+                .spawn(move || {
+                    network_loop(cfg, routes, layout_tx, outgoing, &stop, &active, &slow)
+                })?
         };
         Ok(Self {
             stop,
             active,
+            slow,
             network: Some(network),
             decoders: HashMap::new(),
             routes,
@@ -160,9 +170,14 @@ impl Video {
     /// once none has been shown for a second (server gone, network down):
     /// the Surface would otherwise keep a frozen last frame.
     pub fn is_live(&self, id: MonitorId) -> bool {
+        let stale_after = if self.slow.load(Ordering::Relaxed) {
+            STALE_AFTER_SLOW
+        } else {
+            STALE_AFTER
+        };
         self.decoders
             .get(&id)
-            .is_some_and(|d| d.last_frame.age().is_some_and(|age| age < STALE_AFTER))
+            .is_some_and(|d| d.last_frame.age().is_some_and(|age| age < stale_after))
     }
 
     pub fn set_mode(
@@ -267,6 +282,7 @@ fn network_loop(
     mut outgoing: UnboundedReceiver<Control>,
     stop: &AtomicBool,
     active: &AtomicBool,
+    slow: &AtomicBool,
 ) {
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -287,14 +303,26 @@ fn network_loop(
         while outgoing.try_recv().is_ok() {}
         let address = cfg.addresses[next % cfg.addresses.len().max(1)].clone();
         let result = (|| -> Result<()> {
+            let server = resolve(&address)?;
+            let economy = cfg.economy.applies_to(server.ip());
+            slow.store(economy, Ordering::Relaxed);
+            if economy {
+                info!(
+                    "{address}: economy mode ({} kbps, {} fps)",
+                    cfg.economy.kbps, cfg.economy.fps
+                );
+            }
             let client = ClientConfig {
-                server: resolve(&address)?,
+                server,
                 token: cfg.token.clone(),
                 capabilities: Capabilities {
                     decoders: vec![Codec::Hevc],
                     max_monitors: MAX_MONITORS,
                     audio: false,
                     mic: false,
+                    max_kbps: if economy { cfg.economy.kbps } else { 0 },
+                    max_refresh_mhz: if economy { cfg.economy.fps * 1000 } else { 0 },
+                    reliable_video: economy,
                 },
             };
             let on_layout = |monitors: &[MonitorInfo]| {
@@ -307,12 +335,24 @@ fn network_loop(
                     return Delivery::Closed;
                 }
                 // No decoder (yet) for this monitor: drop, resync on its IDR.
-                match routes
+                let Some(tx) = routes
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .get(&id)
-                    .map(|tx| tx.try_send(f))
-                {
+                    .cloned()
+                else {
+                    return Delivery::Busy;
+                };
+                // Reliable stream: frames come in bursts after a stall and
+                // none may be dropped — wait for the decoder instead (that
+                // also holds the stream back, so the server skips frames).
+                if economy {
+                    return match tx.send(f) {
+                        Ok(()) => Delivery::Accepted,
+                        Err(_) => Delivery::Busy,
+                    };
+                }
+                match Some(tx.try_send(f)) {
                     Some(Ok(())) => Delivery::Accepted,
                     Some(Err(TrySendError::Full(_) | TrySendError::Disconnected(_))) | None => {
                         Delivery::Busy

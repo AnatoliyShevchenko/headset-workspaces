@@ -280,6 +280,14 @@ fn encode_until_reconfigure(
         let waited = t_wait.elapsed();
         // Next frame goes into the other buffer while we encode this one.
         cap.begin();
+        // The network side is behind (a slow reliable link): skip this
+        // frame rather than encode one that would only wait — the next
+        // encoded frame references the last sent one, so nothing breaks.
+        if tx.capacity() == 0 {
+            stats.skipped += 1;
+            stats.maybe_report(&output.0);
+            continue;
+        }
         let idr = ctl.force_idr.swap(false, Ordering::SeqCst);
         let t_enc = std::time::Instant::now();
         let packets = enc.encode(
@@ -321,6 +329,7 @@ struct StageStats {
     /// encode() call (import + NV12 conversion + HEVC), ms.
     encode_ms: Vec<f64>,
     queue_drops: u32,
+    skipped: u32,
 }
 
 impl StageStats {
@@ -343,13 +352,14 @@ impl StageStats {
                 .unwrap_or(f64::NAN)
         };
         tracing::info!(
-            "{output}: {:.1} fps captured; wait for frame p50 {:.1} / p95 {:.1} ms; encode p50 {:.1} / p95 {:.1} ms; queue drops {}",
+            "{output}: {:.1} fps captured; wait for frame p50 {:.1} / p95 {:.1} ms; encode p50 {:.1} / p95 {:.1} ms; queue drops {}, skipped {}",
             self.wait_ms.len() as f64 / secs,
             pct(&mut self.wait_ms, 0.5),
             pct(&mut self.wait_ms, 0.95),
             pct(&mut self.encode_ms, 0.5),
             pct(&mut self.encode_ms, 0.95),
             self.queue_drops,
+            self.skipped,
         );
         *self = Self::default();
     }

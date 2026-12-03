@@ -65,6 +65,7 @@ pub async fn run_client(
     let now_us = || start.elapsed().as_micros() as u64;
     let session = crate::connect(cfg.server).await?;
     let (media, mut ctl_tx, mut ctl_rx) = session.split();
+    let reliable = cfg.capabilities.reliable_video;
 
     ctl_tx
         .send(&Control::Hello {
@@ -78,6 +79,22 @@ pub async fn run_client(
         Some(Control::Reject { reason }) => bail!("server rejected us: {reason}"),
         other => bail!("unexpected reply {other:?}"),
     }
+
+    // Economy mode: whole frames on a reliable stream, read by a task (the
+    // read can't be a select! branch: dropping it midway loses bytes).
+    let (rel_tx, mut rel_rx) = tokio::sync::mpsc::channel::<Media>(2);
+    let _reader = reliable.then(|| {
+        let media = media.clone();
+        AbortOnDrop(tokio::spawn(async move {
+            let mut stream = media.accept_reliable().await?;
+            while let Some(m) = stream.recv().await? {
+                if rel_tx.send(m).await.is_err() {
+                    break;
+                }
+            }
+            anyhow::Ok(())
+        }))
+    });
 
     // Per monitor: each stream has its own frame ids, losses and IDRs.
     let mut streams: HashMap<MonitorId, Stream> = HashMap::new();
@@ -93,7 +110,8 @@ pub async fn run_client(
             if st.reasm.waiting_for_key()
                 && st
                     .last_recovery
-                    .is_none_or(|t| t.elapsed() >= RECOVERY_THROTTLE)
+                    // An IDR takes a round trip to arrive; don't ask again before.
+                    .is_none_or(|t| t.elapsed() >= RECOVERY_THROTTLE.max(media.rtt() * 2))
             {
                 st.last_recovery = Some(Instant::now());
                 ctl_tx
@@ -102,7 +120,12 @@ pub async fn run_client(
             }
         }
         tokio::select! {
-            m = media.recv() => {
+            m = async {
+                tokio::select! {
+                    m = media.recv() => m,
+                    Some(m) = rel_rx.recv() => Ok(m),
+                }
+            } => {
                 let Media::Video(p) = m? else { continue };
                 let monitor = p.monitor_id;
                 let mut closed = false;
@@ -159,6 +182,14 @@ pub async fn run_client(
             }
             _ = report.tick() => stats.report(),
         }
+    }
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<Result<()>>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 

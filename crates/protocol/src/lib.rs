@@ -9,12 +9,12 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 pub mod video;
 
 /// Bumped on every incompatible change; checked in the handshake.
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 5;
 
 /// QUIC ALPN identifier.
 /// Carries the protocol version, so a mismatched peer fails the TLS
 /// handshake instead of misparsing messages (keep in sync, see test).
-pub const ALPN: &[u8] = b"headset-workspaces/4";
+pub const ALPN: &[u8] = b"headset-workspaces/5";
 
 /// Default server UDP port.
 pub const DEFAULT_PORT: u16 = 47800;
@@ -39,6 +39,15 @@ pub struct Capabilities {
     pub max_monitors: u8,
     pub audio: bool,
     pub mic: bool,
+    /// Bitrate ceiling per monitor the client's network can take, kbit/s;
+    /// 0 = no limit (economy mode over a slow link, TZ §6).
+    pub max_kbps: u32,
+    /// Refresh ceiling, millihertz; 0 = no limit.
+    pub max_refresh_mhz: u32,
+    /// Send video as whole frames on a reliable stream instead of
+    /// datagrams: for lossy relayed links, where a lost packet of a big
+    /// keyframe would otherwise stall the picture.
+    pub reliable_video: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -225,6 +234,9 @@ mod tests {
                 max_monitors: 3,
                 audio: false,
                 mic: false,
+                max_kbps: 4000,
+                max_refresh_mhz: 30_000,
+                reliable_video: true,
             },
         };
         assert_eq!(decode::<Control>(&encode(&msg).unwrap()).unwrap(), msg);

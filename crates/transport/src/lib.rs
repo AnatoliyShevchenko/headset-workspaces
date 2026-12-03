@@ -1,6 +1,8 @@
 //! QUIC transport (TZ §5.1): one reliable ordered bidirectional stream for
 //! `Control` messages (u32 length prefix + postcard) and unreliable
-//! datagrams for `Media`.
+//! datagrams for `Media` — or, on slow lossy links (economy mode), one
+//! reliable unidirectional stream of whole frames, like RDP: late but never
+//! lost, so no keyframe storms.
 //!
 //! Security: the server uses a fresh self-signed certificate and the client
 //! does not verify it yet (LAN debugging). TODO: pin the certificate
@@ -23,9 +25,18 @@ pub const IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 const KEEP_ALIVE: Duration = Duration::from_secs(1);
 /// Control messages are small; anything bigger is a bug or an attack.
 const MAX_CONTROL_LEN: usize = 4 << 20;
+/// A whole encoded frame on the reliable media stream.
+const MAX_FRAME_LEN: usize = 16 << 20;
+/// Client's receive window: on the reliable media stream, at most this much
+/// is in flight, which bounds the latency a slow link can pile up (~0.5 s
+/// at 4 Mbit/s) while still allowing ~4 Mbit/s at 0.5 s RTT.
+const CLIENT_STREAM_WINDOW: u32 = 256 << 10;
 
-fn transport_config() -> Arc<quinn::TransportConfig> {
+fn transport_config(client: bool) -> Arc<quinn::TransportConfig> {
     let mut t = quinn::TransportConfig::default();
+    if client {
+        t.stream_receive_window(CLIENT_STREAM_WINDOW.into());
+    }
     t.keep_alive_interval(Some(KEEP_ALIVE));
     t.max_idle_timeout(Some(IDLE_TIMEOUT.try_into().expect("valid timeout")));
     // Room for a few IDR frames (~500 KiB each) in flight.
@@ -55,7 +66,7 @@ impl Server {
         tls.alpn_protocols = vec![ALPN.to_vec()];
         let mut config =
             quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
-        config.transport_config(transport_config());
+        config.transport_config(transport_config(false));
 
         let endpoint =
             quinn::Endpoint::server(config, addr).with_context(|| format!("bind {addr}"))?;
@@ -97,7 +108,7 @@ pub async fn connect(server: SocketAddr) -> Result<Session> {
         .with_no_client_auth();
     tls.alpn_protocols = vec![ALPN.to_vec()];
     let mut config = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
-    config.transport_config(transport_config());
+    config.transport_config(transport_config(true));
 
     let bind: SocketAddr = if server.is_ipv6() {
         "[::]:0".parse()?
@@ -227,6 +238,20 @@ impl MediaChannel {
         Ok(decode(&bytes)?)
     }
 
+    /// Server: opens the reliable media stream (economy mode).
+    pub async fn open_reliable(&self) -> Result<ReliableSender> {
+        Ok(ReliableSender {
+            send: self.conn.open_uni().await?,
+        })
+    }
+
+    /// Client: waits for the server's reliable media stream.
+    pub async fn accept_reliable(&self) -> Result<ReliableReceiver> {
+        Ok(ReliableReceiver {
+            recv: self.conn.accept_uni().await?,
+        })
+    }
+
     pub fn rtt(&self) -> Duration {
         self.conn.rtt()
     }
@@ -295,10 +320,99 @@ impl rustls::client::danger::ServerCertVerifier for AcceptAnyCert {
     }
 }
 
+/// Whole `Media` messages over a reliable stream; `send` waits while the
+/// link (flow control) is full, which is what paces the encoder.
+pub struct ReliableSender {
+    send: quinn::SendStream,
+}
+
+impl ReliableSender {
+    pub async fn send(&mut self, msg: &Media) -> Result<()> {
+        let body = encode(msg)?;
+        self.send
+            .write_all(&(body.len() as u32).to_le_bytes())
+            .await?;
+        self.send.write_all(&body).await?;
+        Ok(())
+    }
+}
+
+pub struct ReliableReceiver {
+    recv: quinn::RecvStream,
+}
+
+impl ReliableReceiver {
+    /// `Ok(None)` when the server closed the stream.
+    pub async fn recv(&mut self) -> Result<Option<Media>> {
+        let mut len = [0u8; 4];
+        match self.recv.read_exact(&mut len).await {
+            Ok(()) => {}
+            Err(quinn::ReadExactError::FinishedEarly(0)) => return Ok(None),
+            Err(e) => return Err(e.into()),
+        }
+        let len = u32::from_le_bytes(len) as usize;
+        if len > MAX_FRAME_LEN {
+            bail!("media message too large: {len} bytes");
+        }
+        let mut body = vec![0u8; len];
+        self.recv.read_exact(&mut body).await?;
+        Ok(Some(decode(&body)?))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use headset_workspaces_protocol::{MonitorId, video::packetize};
+
+    #[tokio::test]
+    async fn reliable_frames_bigger_than_the_window() {
+        let server = Server::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = server.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let s = server.accept().await.unwrap();
+            let (media, _tx, mut rx) = s.split();
+            let mut out = media.open_reliable().await.unwrap();
+            // 3 frames, each bigger than the client's stream window
+            for id in 0..3 {
+                for m in packetize(
+                    MonitorId(0),
+                    id,
+                    0,
+                    id == 0,
+                    &[id as u8; 600_000],
+                    usize::MAX,
+                ) {
+                    out.send(&m).await.unwrap();
+                }
+            }
+            // until the client closes (its Ping arrives first)
+            while let Ok(Some(_)) = rx.recv().await {}
+        });
+
+        let c = connect(addr).await.unwrap();
+        let (media, mut tx, _rx) = c.split();
+        // a stream only shows up at the peer once something is written
+        tx.send(&Control::Ping {
+            seq: 1,
+            client_time: 0,
+        })
+        .await
+        .unwrap();
+        let mut stream = media.accept_reliable().await.unwrap();
+        for id in 0..3u32 {
+            let Some(Media::Video(p)) = stream.recv().await.unwrap() else {
+                panic!("expected video");
+            };
+            assert_eq!(
+                (p.frame_id, p.data_count, p.payload.len()),
+                (id, 1, 600_000)
+            );
+            assert!(p.payload.iter().all(|&b| b == id as u8));
+        }
+        tx.close("done");
+        srv.await.unwrap();
+    }
 
     #[tokio::test]
     async fn control_and_datagrams_roundtrip() {

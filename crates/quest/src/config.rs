@@ -12,6 +12,10 @@
 //! curve=2                     # monitor curvature radius, metres (0 = flat)
 //! gap=3                       # gap between monitors, degrees
 //! passthrough=on              # on: mixed reality (the room around the monitor), off: black void
+//! economy=auto                # on | off | auto: low bitrate and fps for slow links;
+//!                             # auto = on unless the server address is on the LAN
+//! economy_kbps=4000           # economy bitrate ceiling per monitor, kbit/s
+//! economy_fps=30              # economy refresh ceiling
 //! ```
 
 use std::path::Path;
@@ -24,6 +28,45 @@ pub struct Server {
     /// Tried in order until one answers (e.g. LAN first, then Tailscale).
     pub addresses: Vec<String>,
     pub token: String,
+    pub economy: Economy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EconomyMode {
+    On,
+    Off,
+    /// On unless the server is on a private LAN (Tailscale's 100.64/10
+    /// counts as remote: it may well be relayed).
+    Auto,
+}
+
+/// Low bitrate / fps for links that can't carry the full stream (mobile
+/// data, Tailscale relays).
+#[derive(Debug, Clone, Copy)]
+pub struct Economy {
+    pub mode: EconomyMode,
+    pub kbps: u32,
+    pub fps: u32,
+}
+
+impl Economy {
+    /// Whether to ask the server at `ip` for the economy stream.
+    pub fn applies_to(&self, ip: std::net::IpAddr) -> bool {
+        use std::net::IpAddr;
+        match self.mode {
+            EconomyMode::On => true,
+            EconomyMode::Off => false,
+            EconomyMode::Auto => !match ip {
+                IpAddr::V4(v4) => v4.is_private() || v4.is_loopback() || v4.is_link_local(),
+                // fc00::/7 (unique local), fe80::/10
+                IpAddr::V6(v6) => {
+                    v6.is_loopback()
+                        || (v6.segments()[0] & 0xfe00) == 0xfc00
+                        || (v6.segments()[0] & 0xffc0) == 0xfe80
+                }
+            },
+        }
+    }
 }
 
 pub struct Config {
@@ -60,6 +103,11 @@ impl Config {
         // Curved like a desk monitor, a bit more than 1800R scaled up.
         let mut curve = 2.0f32;
         let mut gap_deg = 3.0f32;
+        let mut economy = Economy {
+            mode: EconomyMode::Auto,
+            kbps: 4000,
+            fps: 30,
+        };
         for line in text
             .lines()
             .map(|l| l.split('#').next().unwrap_or("").trim())
@@ -80,6 +128,18 @@ impl Config {
                         _ => bail!("passthrough= on|off"),
                     }
                 }
+                Some(("economy", v)) => {
+                    economy.mode = match v {
+                        "on" | "true" | "1" => EconomyMode::On,
+                        "off" | "false" | "0" => EconomyMode::Off,
+                        "auto" => EconomyMode::Auto,
+                        _ => bail!("economy= on|off|auto"),
+                    }
+                }
+                Some(("economy_kbps", v)) => {
+                    economy.kbps = v.parse().context("economy_kbps= kbit/s")?
+                }
+                Some(("economy_fps", v)) => economy.fps = v.parse().context("economy_fps= Hz")?,
                 _ => warn!("config: ignoring line {line:?}"),
             }
         }
@@ -91,6 +151,7 @@ impl Config {
                     .filter(|a| !a.is_empty())
                     .collect(),
                 token,
+                economy,
             }),
             (None, None) => None,
             _ => bail!("config needs both server= and token="),
