@@ -9,6 +9,7 @@ mod pairing;
 mod physical;
 mod pipeline;
 mod serve;
+mod state;
 
 use anyhow::{Context, Result};
 use backend::{CompositorBackend, hyprland::HyprlandBackend};

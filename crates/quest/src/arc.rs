@@ -1,6 +1,6 @@
 //! Monitors on an arc around the user (TZ §7.3): same left-to-right order
 //! as in the compositor layout, so the cursor crosses between them where you
-//! expect; VR-1 straight ahead, each panel facing you.
+//! expect; the group centred in front of you, each panel facing you.
 
 use headset_workspaces_protocol::MonitorId;
 use openxr as xr;
@@ -74,17 +74,18 @@ pub fn arrange(anchor: Anchor, panels: &[Panel], g: &Geometry) -> Vec<Placed> {
         .map(|p| width_1080p * p.logical_width / 1920.0)
         .collect();
     let angles: Vec<f32> = widths.iter().map(|&w| 2.0 * half_angle(w, g)).collect();
-    // VR-1 (or the middle one) straight ahead, the rest outward from it.
-    let centre = panels
-        .iter()
-        .position(|p| p.id == MonitorId(0))
-        .unwrap_or(panels.len() / 2);
+    // Left to right, then the whole group centred on the look direction:
+    // with 3 monitors the middle one is straight ahead, with 2 you look
+    // between them, with mixed widths the group as a whole is centred.
     let mut offsets = vec![0.0f32; panels.len()];
-    for i in centre + 1..panels.len() {
-        offsets[i] = offsets[i - 1] - (angles[i - 1] / 2.0 + g.gap + angles[i] / 2.0); // right
+    for i in 1..panels.len() {
+        offsets[i] = offsets[i - 1] - (angles[i - 1] / 2.0 + g.gap + angles[i] / 2.0); // next one to the right
     }
-    for i in (0..centre).rev() {
-        offsets[i] = offsets[i + 1] + (angles[i + 1] / 2.0 + g.gap + angles[i] / 2.0); // left
+    if let (Some(first), Some(last)) = (offsets.first().copied(), offsets.last().copied()) {
+        let left_edge = first + angles[0] / 2.0;
+        let right_edge = last - angles[angles.len() - 1] / 2.0;
+        let middle = (left_edge + right_edge) / 2.0;
+        offsets.iter_mut().for_each(|o| *o -= middle);
     }
     panels
         .iter()
@@ -145,5 +146,35 @@ mod tests {
         // a huge radius is practically flat
         let almost_flat = Geometry { curve: 1e4, ..flat };
         assert!((half_angle(1.6, &almost_flat) - half_angle(1.6, &flat)).abs() < 1e-3);
+    }
+
+    fn panel(id: u8, x: i32) -> Panel {
+        Panel {
+            id: MonitorId(id),
+            layout_x: x,
+            logical_width: 1920.0,
+            aspect: 9.0 / 16.0,
+        }
+    }
+
+    #[test]
+    fn group_is_centred() {
+        let g = Geometry {
+            width_1080p: 1.6,
+            distance: 1.5,
+            curve: 2.0,
+            gap: 0.05,
+        };
+        let a = Anchor {
+            position: xr::Vector3f::default(),
+            yaw: 0.0,
+        };
+        // 3 monitors: the middle one straight ahead
+        let p = arrange(a, &[panel(2, 0), panel(0, 1920), panel(1, 3840)], &g);
+        let mid = p.iter().find(|p| p.id == MonitorId(0)).unwrap();
+        assert!(mid.yaw.abs() < 1e-5);
+        // 2 monitors: symmetric around straight ahead
+        let p = arrange(a, &[panel(0, 0), panel(1, 1920)], &g);
+        assert!((p[0].yaw + p[1].yaw).abs() < 1e-5 && p[0].yaw > 0.0);
     }
 }

@@ -37,7 +37,8 @@ fn main() -> Result<()> {
         token: token.context("no pairing token (--token or HW_TOKEN)")?,
         capabilities: Capabilities {
             decoders: vec![Codec::Hevc],
-            max_monitors: 1,
+            // Accept a full set (the server restores the saved one); only VR-1 is shown.
+            max_monitors: 3,
             audio: false,
             mic: false,
         },

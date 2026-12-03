@@ -1,5 +1,5 @@
 //! Network server: one client at a time, up to `max_monitors` VR monitors
-//! (TZ §4.2.1 slots VR-1…VR-N).
+//! (TZ §4.2.1 slots VR-1…VR-N), remembered between sessions.
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
@@ -11,11 +11,12 @@ use headset_workspaces_protocol::{Control, MonitorId, MonitorInfo, PROTOCOL_VERS
 use headset_workspaces_transport::{ControlReceiver, ControlSender, MediaChannel, Server, Session};
 use tokio::sync::mpsc;
 
-use crate::backend::{CompositorBackend, Mode, Position, hyprland::HyprlandBackend};
+use crate::backend::{CompositorBackend, Mode, Position, WorkspaceId, hyprland::HyprlandBackend};
 use crate::capture::monotonic_now;
 use crate::pairing;
 use crate::physical::PhysicalOff;
 use crate::pipeline::{EncodedFrame, Pipeline, PipelineConfig, Started};
+use crate::state::{SavedMonitor, State};
 
 /// What a new VR monitor gets unless the client asks otherwise.
 #[derive(Debug, Clone)]
@@ -103,9 +104,9 @@ async fn run_session(session: Session, cfg: &ServeConfig, token: &str) -> Result
     let (layouts_tx, layouts) = mpsc::unbounded_channel();
     let mut monitors =
         tokio::task::block_in_place(|| Monitors::new(cfg.monitor.clone(), max, tx, layouts_tx))?;
-    let d = &cfg.monitor;
-    tokio::task::block_in_place(|| monitors.add(d.mode, d.scale))?;
-    // Only once VR-1 exists, so the desktop always has a monitor.
+    // Last session's monitors (VR-1 at least).
+    tokio::task::block_in_place(|| monitors.restore())?;
+    // Only once the VR monitors exist, so the desktop always has a monitor.
     let physical = if cfg.disable_physical {
         match tokio::task::spawn_blocking(PhysicalOff::disable_all).await? {
             Ok(p) => Some(p),
@@ -117,12 +118,20 @@ async fn run_session(session: Session, cfg: &ServeConfig, token: &str) -> Result
     } else {
         None
     };
+    // Workspaces back on the VR monitors they were on last time.
+    if let Err(e) = tokio::task::block_in_place(|| monitors.restore_workspaces()) {
+        tracing::warn!("restoring workspaces: {e:#}");
+    }
 
     let result = stream(&media, &mut ctl_tx, &mut ctl_rx, &mut monitors, rx, layouts).await;
-    // Every exit path ends here (TZ §4.2): physical monitors back on (and
-    // workspaces back) first, then the VR monitors go — joining pipelines
-    // can take a frame, so off the async threads.
+    // Every exit path ends here (TZ §4.2): remember where the workspaces
+    // are, physical monitors back on (and workspaces back) first, then the
+    // VR monitors go — joining pipelines can take a frame, so off the
+    // async threads.
     tokio::task::spawn_blocking(move || {
+        if let Err(e) = monitors.record_workspaces() {
+            tracing::warn!("saving workspace placement: {e:#}");
+        }
         drop(physical);
         drop(monitors);
     })
@@ -196,7 +205,7 @@ async fn stream(
                 }
                 Some(Control::AddMonitor { width, height, refresh_mhz, scale_milli }) => {
                     let mode = Mode { width, height, refresh_mhz };
-                    match tokio::task::block_in_place(|| monitors.add(mode, scale_milli as f64 / 1000.0)) {
+                    match tokio::task::block_in_place(|| monitors.add(mode, scale_milli as f64 / 1000.0, None)) {
                         Ok(Some(id)) => tracing::info!("client: added VR-{}", id.0 + 1),
                         Ok(None) => tracing::info!("client: add refused, already {} monitors", monitors.count()),
                         Err(e) => tracing::warn!("add monitor: {e:#}"),
@@ -237,6 +246,8 @@ struct Monitors {
     backend: HyprlandBackend,
     /// Moves to apply once a shrinking monitor has actually shrunk.
     deferred: Option<(MonitorId, BTreeMap<MonitorId, Position>)>,
+    /// Monitors and workspace placement remembered between sessions.
+    state: State,
 }
 
 struct Slot {
@@ -272,6 +283,7 @@ impl Monitors {
             layouts,
             backend,
             deferred: None,
+            state: State::load(),
         })
     }
 
@@ -310,11 +322,11 @@ impl Monitors {
             .collect()
     }
 
-    /// Moves the streaming slots (except `except`) to their place in
-    /// `target`, now: rightward moves rightmost-first, then leftward moves
-    /// leftmost-first, so a monitor only ever moves into free space. A
-    /// position-only change doesn't disturb capture (checked live), so no
-    /// pipeline restart. Blocking (IPC).
+    /// Moves the slots (except `except`) to their place in `target`, now:
+    /// rightward moves rightmost-first, then leftward moves leftmost-first,
+    /// so a monitor only ever moves into free space. A position-only change
+    /// doesn't disturb capture (checked live), so no pipeline restart.
+    /// Blocking (IPC).
     fn move_now(
         &mut self,
         target: &BTreeMap<MonitorId, Position>,
@@ -337,27 +349,34 @@ impl Monitors {
         left.sort_by_key(|(_, old, _)| *old);
         for (id, _, pos) in right.into_iter().chain(left) {
             let slot = self.slots.get_mut(&id).expect("present");
+            self.backend
+                .configure_output(slot.pipeline.output(), slot.mode, pos, slot.scale)?;
             if let Some(st) = slot.started.as_mut() {
-                self.backend
-                    .configure_output(&st.output, slot.mode, pos, slot.scale)?;
                 st.position = pos;
-            } else {
-                // Not streaming yet: let its pipeline apply it.
-                slot.pipeline
-                    .request_reconfigure(slot.mode, slot.scale, pos);
             }
             slot.position = pos;
         }
         Ok(())
     }
 
-    /// Adds the lowest free slot; `None` at the limit. Blocking.
-    fn add(&mut self, mode: Mode, scale: f64) -> Result<Option<MonitorId>> {
-        let Some(id) = (0..self.max)
+    /// Adds `slot` (or the lowest free one); `None` at the limit or if the
+    /// slot is taken. Blocking.
+    fn add(
+        &mut self,
+        mode: Mode,
+        scale: f64,
+        slot: Option<MonitorId>,
+    ) -> Result<Option<MonitorId>> {
+        let free = (0..self.max)
             .map(MonitorId)
-            .find(|id| !self.slots.contains_key(id))
-        else {
-            return Ok(None);
+            .find(|id| !self.slots.contains_key(id));
+        let id = match slot {
+            Some(s) if s.0 < self.max && !self.slots.contains_key(&s) => s,
+            Some(_) => return Ok(None),
+            None => match free {
+                Some(id) => id,
+                None => return Ok(None),
+            },
         };
         let mut members = self.members();
         members.push((id, mode, scale));
@@ -384,6 +403,7 @@ impl Monitors {
                 started: None,
             },
         );
+        self.save_monitors();
         Ok(Some(id))
     }
 
@@ -399,6 +419,7 @@ impl Monitors {
         drop(slot.pipeline); // stops capture, removes the output
         let target = self.arrange(&self.members());
         self.move_now(&target, None)?;
+        self.save_monitors();
         Ok(true)
     }
 
@@ -423,7 +444,98 @@ impl Monitors {
         (slot.mode, slot.scale, slot.position) = (mode, scale, target[&id]);
         slot.pipeline
             .request_reconfigure(mode, scale, slot.position);
+        self.save_monitors();
         Ok(())
+    }
+
+    /// Creates the monitors of the last session (VR-1 at least), on the
+    /// same slots and in the same modes. Blocking.
+    fn restore(&mut self) -> Result<()> {
+        let mut saved = self.state.monitors.clone();
+        saved.retain(|m| m.slot < self.max);
+        saved.sort_by_key(|m| m.slot);
+        if saved.first().is_none_or(|m| m.slot != 0) {
+            let d = &self.defaults;
+            let vr1 = SavedMonitor {
+                slot: 0,
+                width: d.mode.width,
+                height: d.mode.height,
+                refresh_mhz: d.mode.refresh_mhz,
+                scale: d.scale,
+            };
+            saved.insert(0, vr1);
+        }
+        for m in saved {
+            let mode = Mode {
+                width: m.width,
+                height: m.height,
+                refresh_mhz: m.refresh_mhz,
+            };
+            match self.add(mode, m.scale, Some(MonitorId(m.slot))) {
+                Ok(_) => {}
+                // VR-1 is required; the others are best effort.
+                Err(e) if m.slot == 0 => return Err(e),
+                Err(e) => tracing::warn!("restoring VR-{}: {e:#}", m.slot + 1),
+            }
+        }
+        Ok(())
+    }
+
+    fn save_monitors(&mut self) {
+        self.state.monitors = self
+            .slots
+            .iter()
+            .map(|(id, s)| SavedMonitor {
+                slot: id.0,
+                width: s.mode.width,
+                height: s.mode.height,
+                refresh_mhz: s.mode.refresh_mhz,
+                scale: s.scale,
+            })
+            .collect();
+        if let Err(e) = self.state.save() {
+            tracing::warn!("saving state: {e:#}");
+        }
+    }
+
+    /// Puts workspaces back on the VR monitors they were on last session
+    /// (those that exist: Hyprland drops empty workspaces). Blocking.
+    fn restore_workspaces(&mut self) -> Result<()> {
+        let now: HashMap<i64, String> = self
+            .backend
+            .workspaces()?
+            .into_iter()
+            .map(|w| (w.id.0, w.output.0))
+            .collect();
+        for (&ws, &slot) in &self.state.workspaces {
+            let (Some(current), Some(s)) = (now.get(&ws), self.slots.get(&MonitorId(slot))) else {
+                continue;
+            };
+            let target = s.pipeline.output();
+            if *current != target.0 {
+                self.backend.move_workspace(WorkspaceId(ws), target)?;
+                tracing::info!("workspace {ws} → VR-{}", slot + 1);
+            }
+        }
+        Ok(())
+    }
+
+    /// Remembers which workspace is on which VR monitor (session end,
+    /// before they move back to the physical monitors). Blocking.
+    fn record_workspaces(&mut self) -> Result<()> {
+        let slot_of: HashMap<String, u8> = self
+            .slots
+            .iter()
+            .map(|(id, s)| (s.pipeline.output().0.clone(), id.0))
+            .collect();
+        self.state.workspaces = self
+            .backend
+            .workspaces()?
+            .into_iter()
+            .filter_map(|w| Some((w.id.0, *slot_of.get(&w.output.0)?)))
+            .collect();
+        tracing::info!("workspaces on VR monitors: {:?}", self.state.workspaces);
+        self.state.save()
     }
 
     fn request_idr(&self, id: MonitorId) {
@@ -433,11 +545,14 @@ impl Monitors {
     }
 
     /// Records a pipeline report; true if the layout should be re-sent.
-    fn started(&mut self, s: Started) -> Result<bool> {
+    fn started(&mut self, mut s: Started) -> Result<bool> {
         let id = s.id;
         let Some(slot) = self.slots.get_mut(&id) else {
             return Ok(false);
         }; // removed meanwhile
+        // The session moves monitors, so it knows where they are: a report
+        // can carry a position from before a neighbour pushed it aside.
+        s.position = slot.position;
         slot.started = Some(s);
         if self.deferred.as_ref().is_some_and(|(d, _)| *d == id) {
             let (_, target) = self.deferred.take().expect("checked");

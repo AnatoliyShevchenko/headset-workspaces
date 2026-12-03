@@ -60,6 +60,7 @@ pub struct Pipeline {
     force_idr: Arc<AtomicBool>,
     reconfigure: Reconfigure,
     thread: Option<JoinHandle<()>>,
+    output: OutputName,
 }
 
 impl Pipeline {
@@ -89,13 +90,19 @@ impl Pipeline {
                     }
                 })?
         };
-        ready_rx.recv().context("pipeline thread exited")??;
+        let output = ready_rx.recv().context("pipeline thread exited")??;
         Ok(Self {
             stop,
             force_idr,
             reconfigure,
             thread: Some(thread),
+            output,
         })
+    }
+
+    /// The compositor's name of this monitor (`HEADLESS-N`).
+    pub fn output(&self) -> &OutputName {
+        &self.output
     }
 
     /// Next encoded frame will be an IDR.
@@ -132,7 +139,7 @@ fn run(
     ctl: &Control,
     tx: &mpsc::Sender<EncodedFrame>,
     layouts: &mpsc::UnboundedSender<Started>,
-    ready: &std::sync::mpsc::Sender<Result<()>>,
+    ready: &std::sync::mpsc::Sender<Result<OutputName>>,
 ) -> Result<()> {
     let mut backend = HyprlandBackend::connect()?;
     let output = backend.create_virtual_output(cfg.mode, cfg.position, cfg.scale)?;
@@ -149,7 +156,7 @@ fn stream(
     ctl: &Control,
     tx: &mpsc::Sender<EncodedFrame>,
     layouts: &mpsc::UnboundedSender<Started>,
-    ready: &std::sync::mpsc::Sender<Result<()>>,
+    ready: &std::sync::mpsc::Sender<Result<OutputName>>,
 ) -> Result<()> {
     let _keepalive = KeepAlive::start(&output.0)?;
     let (mut mode, mut scale, mut position) = (cfg.mode, cfg.scale, cfg.position);
@@ -188,7 +195,7 @@ fn stream(
             position,
         });
         if let Some(r) = ready.take() {
-            let _ = r.send(Ok(()));
+            let _ = r.send(Ok(output.clone()));
         }
 
         let Some(next) = encode_until_reconfigure(cfg.id, &mut cap, &mut enc, output, ctl, tx)?

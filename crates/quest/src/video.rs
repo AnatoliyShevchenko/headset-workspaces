@@ -35,6 +35,10 @@ pub const MAX_MONITORS: u8 = 3;
 /// goes. Stops its threads on drop.
 pub struct Video {
     stop: Arc<AtomicBool>,
+    /// The user sees the app (headset on, app in front): only then are we
+    /// connected. Otherwise the server would keep the physical monitors
+    /// off for a headset lying on the table (TZ §7.5).
+    active: Arc<AtomicBool>,
     network: Option<JoinHandle<()>>,
     decoders: HashMap<MonitorId, Decoder>,
     /// Where the network thread sends each monitor's frames.
@@ -113,20 +117,38 @@ impl Video {
         let routes: Routes = Arc::default();
         let (layout_tx, layout) = sync_channel::<Vec<MonitorInfo>>(8);
         let (commands, outgoing) = unbounded_channel();
+        let active = Arc::new(AtomicBool::new(false));
         let network = {
-            let (stop, routes) = (stop.clone(), routes.clone());
+            let (stop, routes, active_net) = (stop.clone(), routes.clone(), active.clone());
             std::thread::Builder::new()
                 .name("network".into())
-                .spawn(move || network_loop(cfg, routes, layout_tx, outgoing, &stop))?
+                .spawn(move || network_loop(cfg, routes, layout_tx, outgoing, &stop, &active_net))?
         };
         Ok(Self {
             stop,
+            active,
             network: Some(network),
             decoders: HashMap::new(),
             routes,
             layout,
             commands,
         })
+    }
+
+    /// Connect while the user sees the app, disconnect otherwise (headset
+    /// taken off, standby, system menu): the server then turns the physical
+    /// monitors back on right away, and restores the VR setup on return.
+    pub fn set_active(&self, active: bool) {
+        if self.active.swap(active, Ordering::SeqCst) != active {
+            info!(
+                "stream {}",
+                if active {
+                    "wanted: connecting"
+                } else {
+                    "not visible: disconnecting"
+                }
+            );
+        }
     }
 
     /// The server's VR monitors as last described (latest wins).
@@ -244,6 +266,7 @@ fn network_loop(
     layout_tx: SyncSender<Vec<MonitorInfo>>,
     mut outgoing: UnboundedReceiver<Control>,
     stop: &AtomicBool,
+    active: &AtomicBool,
 ) {
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -253,6 +276,12 @@ fn network_loop(
         Err(e) => return error!("tokio: {e}"),
     };
     while !stop.load(Ordering::SeqCst) {
+        if !active.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(100));
+            continue;
+        }
+        // Commands from before a disconnect (e.g. a mode switch) are stale.
+        while outgoing.try_recv().is_ok() {}
         let result = (|| -> Result<()> {
             let client = ClientConfig {
                 server: resolve(&cfg.address)?,
@@ -268,7 +297,9 @@ fn network_loop(
                 let _ = layout_tx.try_send(monitors.to_vec());
             };
             rt.block_on(run_client(client, &mut outgoing, on_layout, |id, f| {
-                if stop.load(Ordering::SeqCst) {
+                // Frames arrive continuously (server keep-alive), so this ends
+                // the session within a frame of going invisible.
+                if stop.load(Ordering::SeqCst) || !active.load(Ordering::SeqCst) {
                     return Delivery::Closed;
                 }
                 // No decoder (yet) for this monitor: drop, resync on its IDR.
@@ -289,7 +320,7 @@ fn network_loop(
             Ok(()) => info!("session ended"),
             Err(e) => warn!("session: {e:#}"),
         }
-        if !stop.load(Ordering::SeqCst) {
+        if !stop.load(Ordering::SeqCst) && active.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_secs(1)); // then reconnect
         }
     }

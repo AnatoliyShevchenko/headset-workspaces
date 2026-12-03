@@ -261,6 +261,14 @@ fn run(app: &AndroidApp) -> Res<()> {
                 xr::Event::SessionStateChanged(s) => {
                     info!("session state {:?}", s.state());
                     focused = s.state() == xr::SessionState::FOCUSED;
+                    // Stream only while the user can see us (TZ §7.5).
+                    let visible = matches!(
+                        s.state(),
+                        xr::SessionState::VISIBLE | xr::SessionState::FOCUSED
+                    );
+                    if let Some(v) = &video {
+                        v.set_active(visible);
+                    }
                     match s.state() {
                         xr::SessionState::READY => {
                             session

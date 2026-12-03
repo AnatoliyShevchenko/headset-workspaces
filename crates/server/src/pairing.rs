@@ -8,12 +8,17 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 
-pub fn token_path() -> Result<PathBuf> {
+/// `$XDG_CONFIG_HOME/headset-workspaces` (token, saved state).
+pub fn config_dir() -> Result<PathBuf> {
     let base = match std::env::var_os("XDG_CONFIG_HOME") {
         Some(d) if !d.is_empty() => PathBuf::from(d),
         _ => PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?).join(".config"),
     };
-    Ok(base.join("headset-workspaces").join("token"))
+    Ok(base.join("headset-workspaces"))
+}
+
+pub fn token_path() -> Result<PathBuf> {
+    Ok(config_dir()?.join("token"))
 }
 
 /// Loads the token (creating it on first run) and returns it with its path.
