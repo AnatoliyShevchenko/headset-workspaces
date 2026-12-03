@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::net::{SocketAddr, ToSocketAddrs};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -30,6 +31,20 @@ pub struct ClientConfig {
     pub server: SocketAddr,
     pub token: String,
     pub capabilities: Capabilities,
+    /// Where to publish the link stats (e.g. for an in-headset overlay),
+    /// updated every couple of seconds.
+    pub stats: Option<Arc<Mutex<LinkStats>>>,
+}
+
+/// The link as the client sees it, over the last report window.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct LinkStats {
+    pub fps: f32,
+    pub mbps: f32,
+    /// Ping round trip, ms (NaN before the first pong).
+    pub rtt_ms: f32,
+    /// Frames lost since the session started.
+    pub lost: u64,
 }
 
 /// `1.2.3.4`, `1.2.3.4:5`, `::1`, `[::1]:5`, `host`, `host:5`.
@@ -66,6 +81,7 @@ pub async fn run_client(
     let session = crate::connect(cfg.server).await?;
     let (media, mut ctl_tx, mut ctl_rx) = session.split();
     let reliable = cfg.capabilities.reliable_video;
+    let shared_stats = cfg.stats.clone();
 
     ctl_tx
         .send(&Control::Hello {
@@ -180,7 +196,12 @@ pub async fn run_client(
                 seq += 1;
                 ctl_tx.send(&Control::Ping { seq, client_time: now_us() }).await?;
             }
-            _ = report.tick() => stats.report(),
+            _ = report.tick() => {
+                let s = stats.report();
+                if let Some(shared) = &shared_stats {
+                    *shared.lock().unwrap_or_else(|e| e.into_inner()) = s;
+                }
+            }
         }
     }
 }
@@ -226,8 +247,14 @@ impl Default for Stats {
 }
 
 impl Stats {
-    fn report(&mut self) {
+    fn report(&mut self) -> LinkStats {
         let secs = self.since.elapsed().as_secs_f64();
+        let link = LinkStats {
+            fps: (self.frames as f64 / secs) as f32,
+            mbps: (self.bytes as f64 * 8.0 / secs / 1e6) as f32,
+            rtt_ms: self.rtt_ms as f32,
+            lost: self.lost,
+        };
         tracing::info!(
             "{:.1} fps, {:.2} Mbit/s, key {}, lost {}, consumer drops {}, rtt {:.1} ms",
             self.frames as f64 / secs,
@@ -238,5 +265,6 @@ impl Stats {
             self.rtt_ms,
         );
         (self.since, self.frames, self.bytes, self.keys) = (Instant::now(), 0, 0, 0);
+        link
     }
 }

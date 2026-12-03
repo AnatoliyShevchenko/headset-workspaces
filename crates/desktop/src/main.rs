@@ -45,6 +45,7 @@ fn main() -> Result<()> {
             max_refresh_mhz: 0,
             reliable_video: false,
         },
+        stats: None,
     };
 
     // stdout writes happen on a plain thread so a slow player never blocks

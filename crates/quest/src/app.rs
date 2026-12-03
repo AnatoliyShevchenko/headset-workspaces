@@ -9,6 +9,8 @@ use openxr as xr;
 use std::collections::BTreeMap;
 
 use crate::arc::{self, Anchor, Panel};
+use crate::panel::{self as ctl_panel, Action};
+use crate::video::Target;
 use headset_workspaces_protocol::{MonitorId, MonitorInfo};
 use xr::sys::Handle as _;
 
@@ -160,20 +162,31 @@ fn run(app: &AndroidApp) -> Res<()> {
         "layer filter {:?}, 1080p monitor {} m wide at {} m",
         client_cfg.filter, client_cfg.width, client_cfg.distance
     );
-    let geometry = arc::Geometry {
-        width_1080p: client_cfg.width,
-        distance: client_cfg.distance,
-        curve: client_cfg.curve,
+    let mut geometry = arc::Geometry {
+        width_1080p: client_cfg.choice.width,
+        distance: client_cfg.choice.distance,
+        curve: client_cfg.choice.curve,
         gap: client_cfg.gap_deg.to_radians(),
     };
-    let curve = geometry.curve;
     let mut monitors: BTreeMap<MonitorId, Monitor> = BTreeMap::new();
-    let mut video = match client_cfg.server {
-        Some(cfg) => {
-            info!("streaming from {}", cfg.addresses.join(" or "));
-            Some(crate::video::Video::start(cfg).map_err(|e| format!("{e:#}"))?)
+    let mut choice = client_cfg.choice.clone();
+    let mut video = match client_cfg.servers.is_empty() {
+        false => {
+            for s in &client_cfg.servers {
+                info!("server {}: {}", s.name, s.addresses.join(" or "));
+            }
+            let target = Target {
+                server: choice.server,
+                route: choice.route,
+                economy: choice.economy,
+                connect: true,
+            };
+            Some(
+                crate::video::Video::start(client_cfg.servers.clone(), client_cfg.economy, target)
+                    .map_err(|e| format!("{e:#}"))?,
+            )
         }
-        None => {
+        true => {
             info!(
                 "no {}/config: showing the test pattern",
                 config_dir.display()
@@ -209,7 +222,7 @@ fn run(app: &AndroidApp) -> Res<()> {
         })
         .inspect_err(|e| warn!("passthrough unavailable: {e:?}"))
         .ok();
-    let mut mixed_reality = client_cfg.passthrough && passthrough.is_some();
+    let mut mixed_reality = choice.passthrough && passthrough.is_some();
     if let Some((_, layer)) = &passthrough
         && !mixed_reality
     {
@@ -218,6 +231,11 @@ fn run(app: &AndroidApp) -> Res<()> {
     info!("mixed reality {}", if mixed_reality { "on" } else { "off" });
 
     let controls = crate::controls::Controls::new(&instance, &session)?;
+    // The control panel draws with GL in our (current) EGL context.
+    let mut panel = ctl_panel::Panel::new(&session, |name| {
+        egl.get_proc_address(name)
+            .map_or(ptr::null(), |f| f as *const c_void)
+    })?;
     let view_space = session
         .create_reference_space(xr::ReferenceSpaceType::VIEW, xr::Posef::IDENTITY)
         .map_err(err("create VIEW space"))?;
@@ -333,7 +351,7 @@ fn run(app: &AndroidApp) -> Res<()> {
         frame_stream.begin().map_err(err("begin frame"))?;
 
         let input = if focused {
-            controls.poll(&session)?
+            controls.poll(&session, &space, state.predicted_display_time)?
         } else {
             Default::default()
         };
@@ -359,9 +377,91 @@ fn run(app: &AndroidApp) -> Res<()> {
             .and_then(|h| arc::looked_at(&placed, h.yaw))
             .unwrap_or(MonitorId(0));
 
-        if input.toggle_passthrough
-            && let Some((_, layer)) = &passthrough
-        {
+        // Control panel under the monitors.
+        let panel_at = ctl_panel::Panel::place(
+            anchor.unwrap_or(Anchor {
+                position: xr::Vector3f::default(),
+                yaw: 0.0,
+            }),
+            geometry.distance,
+            placed.iter().map(|p| p.size.height).fold(0.5, f32::max),
+        );
+        let (target, status) = match &video {
+            Some(v) => (v.target(), v.status()),
+            None => (
+                Target {
+                    server: 0,
+                    route: None,
+                    economy: choice.economy,
+                    connect: false,
+                },
+                Default::default(),
+            ),
+        };
+        let model = ctl_panel::Model {
+            servers: video.as_ref().map_or(&[][..], |v| v.servers()),
+            target: &target,
+            status: &status,
+            monitors: monitors.values().map(|m| &m.info).collect(),
+            passthrough: passthrough.as_ref().map(|_| mixed_reality),
+            width: geometry.width_1080p,
+            distance: geometry.distance,
+            curve: geometry.curve,
+        };
+        let (actions, beam) = if state.should_render {
+            panel.update(panel_at, &input.pointers, &model)?
+        } else {
+            Default::default()
+        };
+        drop(model);
+        let mut toggle_passthrough = input.toggle_passthrough;
+        let mut recenter = false;
+        let mut set_mode = None;
+        let (mut add_monitor, mut remove_monitor) = (input.add_monitor, None);
+        for a in actions {
+            info!("panel: {a:?}");
+            let _ = controls.buzz(&session);
+            match a {
+                Action::SetTarget(t) => {
+                    if let Some(v) = &video {
+                        v.set_target(t.clone());
+                    }
+                    (choice.server, choice.route, choice.economy) = (t.server, t.route, t.economy);
+                    save_choice(&config_dir, video.as_ref(), &choice);
+                }
+                Action::SetMode {
+                    id,
+                    width,
+                    height,
+                    scale_milli,
+                } => set_mode = Some((id, width, height, scale_milli)),
+                Action::AddMonitor => add_monitor = true,
+                Action::RemoveMonitor(id) => remove_monitor = Some(id),
+                Action::SetPassthrough(on) => toggle_passthrough |= on != mixed_reality,
+                Action::Recenter => recenter = true,
+                Action::SetDistance(d) => {
+                    geometry.distance = d;
+                    choice.distance = d;
+                    save_choice(&config_dir, video.as_ref(), &choice);
+                }
+                Action::SetCurve(r) => {
+                    geometry.curve = r;
+                    choice.curve = r;
+                    save_choice(&config_dir, video.as_ref(), &choice);
+                }
+                Action::SetWidth(w) => {
+                    geometry.width_1080p = w;
+                    choice.width = w;
+                    save_choice(&config_dir, video.as_ref(), &choice);
+                }
+            }
+        }
+        if recenter && let Some(h) = head {
+            info!("recenter (panel)");
+            anchor = Some(h);
+        }
+
+        if toggle_passthrough && let Some((_, layer)) = &passthrough {
             mixed_reality = !mixed_reality;
             let r = if mixed_reality {
                 layer.resume()
@@ -373,6 +473,8 @@ fn run(app: &AndroidApp) -> Res<()> {
             }
             info!("mixed reality {}", if mixed_reality { "on" } else { "off" });
             let _ = controls.buzz(&session);
+            choice.passthrough = mixed_reality;
+            save_choice(&config_dir, video.as_ref(), &choice);
         }
         if let Some(v) = video.as_ref() {
             let target = monitors.get(&looked_at).map(|m| &m.info);
@@ -397,7 +499,19 @@ fn run(app: &AndroidApp) -> Res<()> {
                 v.set_mode(l.id, w, h, l.refresh_mhz, s);
                 let _ = controls.buzz(&session);
             }
-            if input.add_monitor {
+            if let Some((id, w, h, s)) = set_mode
+                && let Some(m) = monitors.get(&id)
+            {
+                v.set_mode(id, w, h, m.info.refresh_mhz, s);
+            }
+            if let Some(id) = remove_monitor
+                && id != MonitorId(0)
+                && monitors.contains_key(&id)
+            {
+                info!("remove VR-{} (panel)", id.0 + 1);
+                v.remove_monitor(id);
+            }
+            if add_monitor {
                 // Same mode as the one you look at.
                 let l = target.or_else(|| monitors.values().next().map(|m| &m.info));
                 let (w, h, r, s) = l.map_or((1920, 1080, 60_000, 1000), |l| {
@@ -444,6 +558,7 @@ fn run(app: &AndroidApp) -> Res<()> {
             .filter(|p| state.should_render && live(p.id))
             .filter_map(|p| Some((p, monitors.get(&p.id)?)))
             .collect();
+        let curve = geometry.curve;
         // Flat panels: quads.
         let quads: Vec<xr::CompositionLayerQuad<'_, xr::OpenGlEs>> = visible
             .iter()
@@ -501,6 +616,15 @@ fn run(app: &AndroidApp) -> Res<()> {
         }
         layers.extend(quads.iter().map(|q| &**q));
         layers.extend(cylinders.iter().map(|c| &**c));
+        // The panel in front of the monitors, the beam on top of it.
+        let panel_layer = panel
+            .layer(panel_at, &space)
+            .filter(|_| state.should_render);
+        let beam_layer = beam
+            .filter(|_| state.should_render)
+            .map(|b| panel.beam_layer(b, &space));
+        layers.extend(panel_layer.iter().map(|l| &**l));
+        layers.extend(beam_layer.iter().map(|l| &**l));
         frame_stream
             .end(
                 state.predicted_display_time,
@@ -510,6 +634,18 @@ fn run(app: &AndroidApp) -> Res<()> {
             .map_err(err("end frame"))?;
     }
     Ok(())
+}
+
+/// Remembers the panel's choice across restarts (errors only logged).
+fn save_choice(
+    dir: &std::path::Path,
+    video: Option<&crate::video::Video>,
+    choice: &crate::config::Choice,
+) {
+    let servers = video.map_or(&[][..], |v| v.servers());
+    if let Err(e) = crate::config::save_choice(dir, servers, choice) {
+        warn!("saving panel choice: {e:#}");
+    }
 }
 
 /// One VR monitor: a Surface-backed swapchain, its window and what the

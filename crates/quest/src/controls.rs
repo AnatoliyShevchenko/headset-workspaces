@@ -11,6 +11,8 @@
 //!   at (not VR-1) — a hold, because grip + Y happens by accident when
 //!   picking the controllers up.
 //!
+//! Either hand: point at the control panel and pull the trigger.
+//!
 //! Every action is confirmed by a short vibration.
 
 use openxr as xr;
@@ -25,12 +27,32 @@ pub struct Controls {
     x: xr::Action<bool>,
     y: xr::Action<bool>,
     haptic: xr::Action<xr::Haptic>,
+    /// Pointing ray and trigger per hand (left, right), for the panel.
+    aim: [xr::Action<xr::Posef>; 2],
+    aim_space: [xr::Space; 2],
+    trigger: [xr::Action<bool>; 2],
     /// Since when grip + Y is held, and whether that hold already fired.
     y_hold: std::cell::Cell<(Option<std::time::Instant>, bool)>,
 }
 
 /// How long grip + Y must be held to remove a monitor.
 const REMOVE_HOLD: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// A controller's pointing ray.
+#[derive(Debug, Clone, Copy)]
+pub struct Ray {
+    pub origin: xr::Vector3f,
+    /// Unit direction.
+    pub dir: xr::Vector3f,
+}
+
+/// One hand's pointer this frame.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Pointer {
+    pub ray: Option<Ray>,
+    /// Trigger held.
+    pub trigger: bool,
+}
 
 /// Button presses since the last poll.
 #[derive(Debug, Default, Clone, Copy)]
@@ -41,6 +63,8 @@ pub struct Input {
     pub toggle_passthrough: bool,
     pub add_monitor: bool,
     pub remove_monitor: bool,
+    /// Left, right.
+    pub pointers: [Pointer; 2],
 }
 
 type Res<T> = Result<T, String>;
@@ -70,6 +94,18 @@ impl Controls {
         let haptic = set
             .create_action::<xr::Haptic>("haptic", "Haptic", &[])
             .map_err(err("haptic action"))?;
+        let pose = |name: &str, label: &str| {
+            set.create_action::<xr::Posef>(name, label, &[])
+                .map_err(err("create pose action"))
+        };
+        let aim = [
+            pose("aim_left", "Left aim")?,
+            pose("aim_right", "Right aim")?,
+        ];
+        let trigger = [
+            action("trigger_left", "Left trigger")?,
+            action("trigger_right", "Right trigger")?,
+        ];
 
         let path = |p: &str| instance.string_to_path(p).map_err(err("string_to_path"));
         instance
@@ -86,12 +122,21 @@ impl Controls {
                     xr::Binding::new(&y, path("/user/hand/left/input/y/click")?),
                     xr::Binding::new(&haptic, path("/user/hand/right/output/haptic")?),
                     xr::Binding::new(&haptic, path("/user/hand/left/output/haptic")?),
+                    xr::Binding::new(&aim[0], path("/user/hand/left/input/aim/pose")?),
+                    xr::Binding::new(&aim[1], path("/user/hand/right/input/aim/pose")?),
+                    xr::Binding::new(&trigger[0], path("/user/hand/left/input/trigger/value")?),
+                    xr::Binding::new(&trigger[1], path("/user/hand/right/input/trigger/value")?),
                 ],
             )
             .map_err(err("suggest bindings"))?;
         session
             .attach_action_sets(&[&set])
             .map_err(err("attach action sets"))?;
+        let space = |a: &xr::Action<xr::Posef>| {
+            a.create_space(session, xr::Path::NULL, xr::Posef::IDENTITY)
+                .map_err(err("aim space"))
+        };
+        let aim_space = [space(&aim[0])?, space(&aim[1])?];
         Ok(Self {
             set,
             right_grip,
@@ -102,13 +147,21 @@ impl Controls {
             x,
             y,
             haptic,
+            aim,
+            aim_space,
+            trigger,
             y_hold: Default::default(),
         })
     }
 
     /// Syncs actions (only valid while the session is focused) and returns
     /// what was pressed since the previous call.
-    pub fn poll(&self, session: &xr::Session<xr::OpenGlEs>) -> Res<Input> {
+    pub fn poll(
+        &self,
+        session: &xr::Session<xr::OpenGlEs>,
+        base: &xr::Space,
+        time: xr::Time,
+    ) -> Res<Input> {
         session
             .sync_actions(&[xr::ActiveActionSet::new(&self.set)])
             .map_err(err("sync actions"))?;
@@ -137,7 +190,18 @@ impl Controls {
             self.y_hold.set((None, false));
             false
         };
+        let mut pointers = [Pointer::default(); 2];
+        for (i, p) in pointers.iter_mut().enumerate() {
+            p.trigger = held(&self.trigger[i])?;
+            let active = self.aim[i]
+                .is_active(session, xr::Path::NULL)
+                .map_err(err("aim active"))?;
+            if active {
+                p.ray = ray(&self.aim_space[i], base, time);
+            }
+        }
         Ok(Input {
+            pointers,
             next_mode: right_held && pressed(&self.a)?,
             prev_mode: right_held && pressed(&self.b)?,
             recenter: !right_held && stick,
@@ -186,8 +250,26 @@ pub fn head_anchor(
     })
 }
 
+/// The aim pose as a ray: from the controller tip along its −Z.
+fn ray(aim: &xr::Space, base: &xr::Space, time: xr::Time) -> Option<Ray> {
+    let loc = aim.locate(base, time).ok()?;
+    let valid = xr::SpaceLocationFlags::POSITION_VALID | xr::SpaceLocationFlags::ORIENTATION_VALID;
+    if !loc.location_flags.contains(valid) {
+        return None;
+    }
+    let d = rotate(loc.pose.orientation, [0.0, 0.0, -1.0]);
+    Some(Ray {
+        origin: loc.pose.position,
+        dir: xr::Vector3f {
+            x: d[0],
+            y: d[1],
+            z: d[2],
+        },
+    })
+}
+
 /// Rotates `v` by unit quaternion `q`.
-fn rotate(q: xr::Quaternionf, v: [f32; 3]) -> [f32; 3] {
+pub fn rotate(q: xr::Quaternionf, v: [f32; 3]) -> [f32; 3] {
     let u = [q.x, q.y, q.z];
     let cross = |a: [f32; 3], b: [f32; 3]| {
         [

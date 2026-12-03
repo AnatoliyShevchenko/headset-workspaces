@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use headset_workspaces_protocol::MonitorId;
 use headset_workspaces_protocol::video::hevc_is_idr;
 use tokio::sync::mpsc;
@@ -161,6 +161,8 @@ fn stream(
     let _keepalive = KeepAlive::start(&output.0)?;
     let (mut mode, mut scale, mut position) = (cfg.mode, cfg.scale, cfg.position);
     let mut ready = Some(ready);
+    // Recent capture restarts, to give up on an output that keeps failing.
+    let mut reopens: Vec<std::time::Instant> = Vec::new();
     loop {
         let (mut cap, width, height) = open_capture(output, mode)?;
         let device = cap.device_path().context("no DMA-BUF device")?.to_owned();
@@ -198,9 +200,22 @@ fn stream(
             let _ = r.send(Ok(output.clone()));
         }
 
-        let Some(next) = encode_until_reconfigure(cfg.id, &mut cap, &mut enc, output, ctl, tx)?
-        else {
-            return Ok(()); // stopped
+        let next = match encode_until_reconfigure(cfg.id, &mut cap, &mut enc, output, ctl, tx)? {
+            Next::Stop => return Ok(()),
+            Next::Reconfigure(m, s, p) => (m, s, p),
+            // Hyprland sometimes changes the buffer constraints once more
+            // after a mode change has settled: a new session fixes it.
+            Next::Reopen(e) => {
+                reopens.retain(|t| t.elapsed() < std::time::Duration::from_secs(10));
+                reopens.push(std::time::Instant::now());
+                if reopens.len() > 5 {
+                    bail!("capture keeps failing: {e:#}");
+                }
+                tracing::warn!("{}: {e:#}; restarting capture", output.0);
+                drop(enc);
+                drop(cap);
+                continue;
+            }
         };
         // Free the capture buffers before the output changes size.
         drop(enc);
@@ -249,7 +264,16 @@ fn open_capture(output: &OutputName, mode: Mode) -> Result<(Capturer, u32, u32)>
     Ok((cap, w, h))
 }
 
-/// Streams frames until `stop` (→ `None`) or a reconfiguration is requested.
+/// Why streaming into one capture session ended.
+enum Next {
+    Stop,
+    Reconfigure(Mode, f64, Position),
+    /// The capture session failed (e.g. buffer constraints changed).
+    Reopen(anyhow::Error),
+}
+
+/// Streams frames until `stop`, a reconfiguration request or a capture
+/// failure.
 fn encode_until_reconfigure(
     id: MonitorId,
     cap: &mut Capturer,
@@ -257,25 +281,25 @@ fn encode_until_reconfigure(
     output: &OutputName,
     ctl: &Control,
     tx: &mpsc::Sender<EncodedFrame>,
-) -> Result<Option<(Mode, f64, Position)>> {
+) -> Result<Next> {
     let mut stats = StageStats::default();
     loop {
         if ctl.stop.load(Ordering::SeqCst) {
-            return Ok(None);
+            return Ok(Next::Stop);
         }
-        if let Some(next) = ctl
+        if let Some((m, s, p)) = ctl
             .reconfigure
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take()
         {
-            return Ok(Some(next));
+            return Ok(Next::Reconfigure(m, s, p));
         }
         let t_wait = std::time::Instant::now();
         let f = match cap.finish() {
             Ok(f) => f,
-            Err(_) if ctl.stop.load(Ordering::SeqCst) => return Ok(None),
-            Err(e) => return Err(e),
+            Err(_) if ctl.stop.load(Ordering::SeqCst) => return Ok(Next::Stop),
+            Err(e) => return Ok(Next::Reopen(e)),
         };
         let waited = t_wait.elapsed();
         // Next frame goes into the other buffer while we encode this one.
@@ -314,7 +338,7 @@ fn encode_until_reconfigure(
                 stats.queue_drops += 1;
                 ctl.force_idr.store(true, Ordering::SeqCst);
             }
-            Err(mpsc::error::TrySendError::Closed(_)) => return Ok(None),
+            Err(mpsc::error::TrySendError::Closed(_)) => return Ok(Next::Stop),
         }
         stats.maybe_report(&output.0);
     }

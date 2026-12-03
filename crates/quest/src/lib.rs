@@ -1,7 +1,5 @@
-//! Quest 3 client (TZ §7). M2 step 1: OpenXR session + one quad layer
-//! backed by an Android Surface (`XR_KHR_android_surface_swapchain`) with
-//! a test pattern drawn straight into it. Next: MediaCodec decodes into
-//! that same Surface.
+//! Quest 3 client (TZ §7): OpenXR session, one Surface-backed layer per VR
+//! monitor that MediaCodec decodes into, and a control panel under them.
 
 #[cfg(target_os = "android")]
 mod app;
@@ -11,5 +9,7 @@ mod arc;
 mod config;
 #[cfg(target_os = "android")]
 mod controls;
+#[cfg(target_os = "android")]
+mod panel;
 #[cfg(target_os = "android")]
 mod video;

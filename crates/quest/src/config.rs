@@ -3,9 +3,12 @@
 //! (`adb push`). Read once at start.
 //!
 //! ```text
-//! server=192.168.1.134, 100.94.59.39   # HOST[:PORT], tried in order (e.g. LAN, then Tailscale);
-//!                                       # without it a test pattern is shown
-//! token=…                     # `headset-workspaces-server token`
+//! server.desktop=192.168.1.134, 100.94.59.39   # a server: HOST[:PORT] routes tried in order
+//! token.desktop=…                               # (e.g. LAN, then Tailscale); its pairing token
+//! server.laptop=100.73.229.1                    # more servers: pick one on the control panel
+//! token.laptop=…
+//! server=…  token=…           # a single unnamed server (older configs)
+//!                             # without any server a test pattern is shown
 //! filter=ss-quality           # none | ss | ss-quality | sharp | sharp-quality | auto, comma-separated
 //! width=1.6                   # monitor width, metres
 //! distance=1.5                # distance from the user, metres
@@ -17,18 +20,28 @@
 //! economy_kbps=4000           # economy bitrate ceiling per monitor, kbit/s
 //! economy_fps=30              # economy refresh ceiling
 //! ```
+//!
+//! Choices made on the control panel (server, route, economy, mixed
+//! reality, monitor size, curve and distance) are kept in `panel` next to it and win over the config.
 
+use std::collections::BTreeMap;
+use std::net::IpAddr;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use log::warn;
 use openxr::sys::CompositionLayerSettingsFlagsFB as Flags;
 
+/// Name of the server given as plain `server=`.
+const UNNAMED: &str = "server";
+
+#[derive(Debug, Clone)]
 pub struct Server {
-    /// Tried in order until one answers (e.g. LAN first, then Tailscale).
+    pub name: String,
+    /// Routes to it, tried in order until one answers (e.g. LAN first, then
+    /// Tailscale).
     pub addresses: Vec<String>,
     pub token: String,
-    pub economy: Economy,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,6 +51,25 @@ pub enum EconomyMode {
     /// On unless the server is on a private LAN (Tailscale's 100.64/10
     /// counts as remote: it may well be relayed).
     Auto,
+}
+
+impl EconomyMode {
+    fn parse(v: &str) -> Result<Self> {
+        Ok(match v {
+            "on" | "true" | "1" => Self::On,
+            "off" | "false" | "0" => Self::Off,
+            "auto" => Self::Auto,
+            _ => bail!("economy= on|off|auto"),
+        })
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::On => "on",
+            Self::Off => "off",
+            Self::Auto => "auto",
+        }
+    }
 }
 
 /// Low bitrate / fps for links that can't carry the full stream (mobile
@@ -51,52 +83,113 @@ pub struct Economy {
 
 impl Economy {
     /// Whether to ask the server at `ip` for the economy stream.
-    pub fn applies_to(&self, ip: std::net::IpAddr) -> bool {
-        use std::net::IpAddr;
+    pub fn applies_to(&self, ip: IpAddr) -> bool {
         match self.mode {
             EconomyMode::On => true,
             EconomyMode::Off => false,
-            EconomyMode::Auto => !match ip {
-                IpAddr::V4(v4) => v4.is_private() || v4.is_loopback() || v4.is_link_local(),
-                // fc00::/7 (unique local), fe80::/10
-                IpAddr::V6(v6) => {
-                    v6.is_loopback()
-                        || (v6.segments()[0] & 0xfe00) == 0xfc00
-                        || (v6.segments()[0] & 0xffc0) == 0xfe80
-                }
-            },
+            EconomyMode::Auto => route_kind(ip) != RouteKind::Lan,
         }
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteKind {
+    Lan,
+    Tailscale,
+    Internet,
+}
+
+pub fn route_kind(ip: IpAddr) -> RouteKind {
+    match ip {
+        IpAddr::V4(v4) if v4.is_private() || v4.is_loopback() || v4.is_link_local() => {
+            RouteKind::Lan
+        }
+        // 100.64.0.0/10 (CGNAT range, used by Tailscale)
+        IpAddr::V4(v4) if v4.octets()[0] == 100 && (v4.octets()[1] & 0xc0) == 64 => {
+            RouteKind::Tailscale
+        }
+        // fd7a:115c:a1e0::/48 (Tailscale)
+        IpAddr::V6(v6) if v6.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0] => RouteKind::Tailscale,
+        // fc00::/7 (unique local), fe80::/10, ::1
+        IpAddr::V6(v6)
+            if v6.is_loopback()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                || (v6.segments()[0] & 0xffc0) == 0xfe80 =>
+        {
+            RouteKind::Lan
+        }
+        _ => RouteKind::Internet,
+    }
+}
+
+/// What the control panel last chose; persisted in `panel`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Choice {
+    /// Index into `Config::servers`.
+    pub server: usize,
+    /// Index into that server's addresses; `None` = try them in order.
+    pub route: Option<usize>,
+    pub economy: EconomyMode,
+    pub passthrough: bool,
+    /// Width of a 1080p monitor, metres (the panel's size buttons).
+    pub width: f32,
+    /// Curvature radius, metres; 0 = flat.
+    pub curve: f32,
+    /// Distance to the monitors, metres.
+    pub distance: f32,
+}
+
 pub struct Config {
-    pub server: Option<Server>,
+    pub servers: Vec<Server>,
+    pub economy: Economy,
+    /// Initial choice: from `panel` if present, else the config's defaults.
+    pub choice: Choice,
     /// `XR_FB_composition_layer_settings` for the monitor quads: how the
     /// compositor filters them when scaling to the display.
     pub filter: Flags,
     /// Monitor quad width and distance, metres.
     pub width: f32,
     pub distance: f32,
-    /// Curvature radius of the monitors, metres; 0 = flat.
-    pub curve: f32,
     /// Gap between neighbouring monitors, degrees.
     pub gap_deg: f32,
-    /// Start in mixed reality (toggle in the headset with grip + stick).
-    pub passthrough: bool,
 }
 
 /// Smooths the pixel grid of a 1080p panel at ~1.5 m (user feedback, M2).
 const DEFAULT_FILTER: &str = "ss-quality";
 
+fn read_lines(path: &Path) -> Result<Vec<(String, String)>> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+    };
+    Ok(text
+        .lines()
+        .map(|l| l.split('#').next().unwrap_or("").trim())
+        .filter(|l| !l.is_empty())
+        .filter_map(|l| {
+            let kv = l
+                .split_once('=')
+                .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()));
+            if kv.is_none() {
+                warn!("config: ignoring line {l:?}");
+            }
+            kv
+        })
+        .collect())
+}
+
+fn on_off(key: &str, v: &str) -> Result<bool> {
+    match v {
+        "on" | "true" | "1" => Ok(true),
+        "off" | "false" | "0" => Ok(false),
+        _ => bail!("{key}= on|off"),
+    }
+}
+
 impl Config {
     pub fn load(dir: &Path) -> Result<Self> {
-        let path = dir.join("config");
-        let text = match std::fs::read_to_string(&path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
-        };
-        let (mut address, mut token, mut filter) = (None, None, DEFAULT_FILTER.to_owned());
+        let mut filter = DEFAULT_FILTER.to_owned();
         // ≈ 27" monitor at arm's length.
         let (mut width, mut distance) = (1.6f32, 1.5f32);
         let mut passthrough = true;
@@ -108,67 +201,124 @@ impl Config {
             kbps: 4000,
             fps: 30,
         };
-        for line in text
-            .lines()
-            .map(|l| l.split('#').next().unwrap_or("").trim())
-            .filter(|l| !l.is_empty())
-        {
-            match line.split_once('=').map(|(k, v)| (k.trim(), v.trim())) {
-                Some(("server", v)) => address = Some(v.to_owned()),
-                Some(("token", v)) => token = Some(v.to_owned()),
-                Some(("filter", v)) => filter = v.to_owned(),
-                Some(("width", v)) => width = v.parse().context("width= metres")?,
-                Some(("distance", v)) => distance = v.parse().context("distance= metres")?,
-                Some(("curve", v)) => curve = v.parse().context("curve= metres (0 = flat)")?,
-                Some(("gap", v)) => gap_deg = v.parse().context("gap= degrees")?,
-                Some(("passthrough", v)) => {
-                    passthrough = match v {
-                        "on" | "true" | "1" => true,
-                        "off" | "false" | "0" => false,
-                        _ => bail!("passthrough= on|off"),
+        // name → addresses / token, in config order
+        let mut order: Vec<String> = Vec::new();
+        let mut addresses: BTreeMap<String, String> = BTreeMap::new();
+        let mut tokens: BTreeMap<String, String> = BTreeMap::new();
+        for (k, v) in read_lines(&dir.join("config"))? {
+            let (key, name) = match k.split_once('.') {
+                Some((key, name)) => (key, name.to_owned()),
+                None => (k.as_str(), UNNAMED.to_owned()),
+            };
+            match key {
+                "server" => {
+                    if !order.contains(&name) {
+                        order.push(name.clone());
                     }
+                    addresses.insert(name, v);
                 }
-                Some(("economy", v)) => {
-                    economy.mode = match v {
-                        "on" | "true" | "1" => EconomyMode::On,
-                        "off" | "false" | "0" => EconomyMode::Off,
-                        "auto" => EconomyMode::Auto,
-                        _ => bail!("economy= on|off|auto"),
-                    }
+                "token" => {
+                    tokens.insert(name, v);
                 }
-                Some(("economy_kbps", v)) => {
-                    economy.kbps = v.parse().context("economy_kbps= kbit/s")?
-                }
-                Some(("economy_fps", v)) => economy.fps = v.parse().context("economy_fps= Hz")?,
-                _ => warn!("config: ignoring line {line:?}"),
+                "filter" => filter = v,
+                "width" => width = v.parse().context("width= metres")?,
+                "distance" => distance = v.parse().context("distance= metres")?,
+                "curve" => curve = v.parse().context("curve= metres (0 = flat)")?,
+                "gap" => gap_deg = v.parse().context("gap= degrees")?,
+                "passthrough" => passthrough = on_off("passthrough", &v)?,
+                "economy" => economy.mode = EconomyMode::parse(&v)?,
+                "economy_kbps" => economy.kbps = v.parse().context("economy_kbps= kbit/s")?,
+                "economy_fps" => economy.fps = v.parse().context("economy_fps= Hz")?,
+                _ => warn!("config: ignoring {k}"),
             }
         }
-        let server = match (address, token) {
-            (Some(address), Some(token)) => Some(Server {
-                addresses: address
-                    .split(',')
-                    .map(|a| a.trim().to_owned())
-                    .filter(|a| !a.is_empty())
-                    .collect(),
+        let mut servers = Vec::new();
+        for name in order {
+            let list: Vec<String> = addresses[&name]
+                .split(',')
+                .map(|a| a.trim().to_owned())
+                .filter(|a| !a.is_empty())
+                .collect();
+            if list.is_empty() {
+                bail!("server {name} has no address");
+            }
+            // A named server may share the plain `token=`.
+            let token = tokens
+                .get(&name)
+                .or_else(|| tokens.get(UNNAMED))
+                .with_context(|| format!("no token for server {name} (token.{name}= or token=)"))?
+                .clone();
+            servers.push(Server {
+                name,
+                addresses: list,
                 token,
-                economy,
-            }),
-            (None, None) => None,
-            _ => bail!("config needs both server= and token="),
-        };
-        if server.as_ref().is_some_and(|s| s.addresses.is_empty()) {
-            bail!("server= has no address");
+            });
         }
+
+        let mut choice = Choice {
+            server: 0,
+            route: None,
+            economy: economy.mode,
+            passthrough,
+            width,
+            curve,
+            distance,
+        };
+        // The panel's last choice, as long as it still fits the config.
+        for (k, v) in read_lines(&dir.join("panel")).unwrap_or_default() {
+            match k.as_str() {
+                "server" => {
+                    if let Some(i) = servers.iter().position(|s| s.name == v) {
+                        choice.server = i;
+                    }
+                }
+                "route" => choice.route = v.parse().ok(),
+                "economy" => choice.economy = EconomyMode::parse(&v).unwrap_or(choice.economy),
+                "passthrough" => choice.passthrough = on_off(&k, &v).unwrap_or(choice.passthrough),
+                "width" => choice.width = v.parse().unwrap_or(choice.width),
+                "curve" => choice.curve = v.parse().unwrap_or(choice.curve),
+                "distance" => choice.distance = v.parse().unwrap_or(choice.distance),
+                _ => {}
+            }
+        }
+        if choice.route.is_some_and(|r| {
+            servers
+                .get(choice.server)
+                .is_none_or(|s| r >= s.addresses.len())
+        }) {
+            choice.route = None;
+        }
+
         Ok(Self {
-            server,
+            servers,
+            economy,
+            choice,
             filter: parse_filter(&filter)?,
             width,
             distance,
-            curve,
             gap_deg,
-            passthrough,
         })
     }
+}
+
+/// Saves the panel's choice next to the config.
+pub fn save_choice(dir: &Path, servers: &[Server], c: &Choice) -> Result<()> {
+    let mut text = String::from("# written by the control panel\n");
+    if let Some(s) = servers.get(c.server) {
+        text += &format!("server={}\n", s.name);
+    }
+    if let Some(r) = c.route {
+        text += &format!("route={r}\n");
+    }
+    text += &format!("economy={}\n", c.economy.as_str());
+    text += &format!("passthrough={}\n", if c.passthrough { "on" } else { "off" });
+    text += &format!("width={:.2}\n", c.width);
+    text += &format!("curve={:.2}\n", c.curve);
+    text += &format!("distance={:.2}\n", c.distance);
+    let path = dir.join("panel");
+    let tmp = dir.join("panel.tmp");
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, &path).with_context(|| format!("write {}", path.display()))
 }
 
 fn parse_filter(s: &str) -> Result<Flags> {

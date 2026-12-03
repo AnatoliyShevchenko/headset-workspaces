@@ -10,10 +10,12 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
-use crate::config::Server;
+use crate::config::{Economy, EconomyMode, Server};
 use headset_workspaces_protocol::video::Frame;
 use headset_workspaces_protocol::{Capabilities, Codec, Control, MonitorId, MonitorInfo};
-use headset_workspaces_transport::client::{ClientConfig, Delivery, resolve, run_client};
+use headset_workspaces_transport::client::{
+    ClientConfig, Delivery, LinkStats, resolve, run_client,
+};
 use log::{error, info, warn};
 use ndk::media::media_codec::{
     DequeuedInputBufferResult, DequeuedOutputBufferInfoResult, MediaCodec, MediaCodecDirection,
@@ -44,6 +46,8 @@ pub struct Video {
     active: Arc<AtomicBool>,
     /// The current session is in economy mode (slow link).
     slow: Arc<AtomicBool>,
+    /// Which server / route to use and how that's going (control panel).
+    link: Arc<Link>,
     network: Option<JoinHandle<()>>,
     decoders: HashMap<MonitorId, Decoder>,
     /// Where the network thread sends each monitor's frames.
@@ -117,7 +121,17 @@ impl Drop for Video {
 }
 
 impl Video {
-    pub fn start(cfg: Server) -> Result<Self> {
+    pub fn start(servers: Vec<Server>, economy: Economy, target: Target) -> Result<Self> {
+        let link = Arc::new(Link {
+            servers,
+            economy,
+            state: Mutex::new(LinkState {
+                target,
+                generation: 0,
+                status: Status::default(),
+            }),
+            stats: Arc::default(),
+        });
         let stop = Arc::new(AtomicBool::new(false));
         let routes: Routes = Arc::default();
         let (layout_tx, layout) = sync_channel::<Vec<MonitorInfo>>(8);
@@ -126,17 +140,18 @@ impl Video {
         let slow = Arc::new(AtomicBool::new(false));
         let network = {
             let (stop, routes) = (stop.clone(), routes.clone());
-            let (active, slow) = (active.clone(), slow.clone());
+            let (active, slow, link) = (active.clone(), slow.clone(), link.clone());
             std::thread::Builder::new()
                 .name("network".into())
                 .spawn(move || {
-                    network_loop(cfg, routes, layout_tx, outgoing, &stop, &active, &slow)
+                    network_loop(&link, routes, layout_tx, outgoing, &stop, &active, &slow)
                 })?
         };
         Ok(Self {
             stop,
             active,
             slow,
+            link,
             network: Some(network),
             decoders: HashMap::new(),
             routes,
@@ -159,6 +174,32 @@ impl Video {
                 }
             );
         }
+    }
+
+    pub fn servers(&self) -> &[Server] {
+        &self.link.servers
+    }
+
+    pub fn target(&self) -> Target {
+        self.link.lock().target.clone()
+    }
+
+    /// Switches server / route / economy (reconnects) or (dis)connects.
+    pub fn set_target(&self, target: Target) {
+        let mut st = self.link.lock();
+        if st.target != target {
+            info!("link target {target:?}");
+            st.target = target;
+            st.generation += 1;
+        }
+    }
+
+    pub fn status(&self) -> Status {
+        let mut status = self.link.lock().status.clone();
+        if status.connected {
+            status.stats = *self.link.stats.lock().unwrap_or_else(|e| e.into_inner());
+        }
+        status
     }
 
     /// The server's VR monitors as last described (latest wins).
@@ -276,7 +317,7 @@ impl Video {
 }
 
 fn network_loop(
-    cfg: Server,
+    link: &Link,
     routes: Routes,
     layout_tx: SyncSender<Vec<MonitorInfo>>,
     mut outgoing: UnboundedReceiver<Control>,
@@ -291,47 +332,81 @@ fn network_loop(
         Ok(rt) => rt,
         Err(e) => return error!("tokio: {e}"),
     };
-    // Which configured address to try next: back to the first after a
-    // session that ended normally, on to the next after a failure.
+    // With automatic routing: which address to try next — back to the first
+    // after a session that ended normally, on to the next after a failure.
     let mut next = 0usize;
     while !stop.load(Ordering::SeqCst) {
-        if !active.load(Ordering::SeqCst) {
+        let (target, generation) = {
+            let st = link.lock();
+            (st.target.clone(), st.generation)
+        };
+        let Some(server) = link
+            .servers
+            .get(target.server)
+            .filter(|_| target.connect && active.load(Ordering::SeqCst))
+        else {
+            link.set_status(|s| {
+                s.connected = false;
+                s.address = None;
+            });
             std::thread::sleep(Duration::from_millis(100));
             continue;
-        }
+        };
         // Commands from before a disconnect (e.g. a mode switch) are stale.
         while outgoing.try_recv().is_ok() {}
-        let address = cfg.addresses[next % cfg.addresses.len().max(1)].clone();
+        let n = server.addresses.len().max(1);
+        let index = target.route.unwrap_or(next) % n;
+        let address = server.addresses[index].clone();
+        let economy = Economy {
+            mode: target.economy,
+            ..link.economy
+        };
+        // Leave the session as soon as the target changes or we're hidden.
+        let changed = || {
+            stop.load(Ordering::SeqCst)
+                || !active.load(Ordering::SeqCst)
+                || link.lock().generation != generation
+        };
+        link.set_status(|s| {
+            s.address = Some(index);
+            s.connected = false;
+        });
         let result = (|| -> Result<()> {
-            let server = resolve(&address)?;
-            let economy = cfg.economy.applies_to(server.ip());
-            slow.store(economy, Ordering::Relaxed);
-            if economy {
+            let ip = resolve(&address)?;
+            let economy_on = economy.applies_to(ip.ip());
+            slow.store(economy_on, Ordering::Relaxed);
+            link.set_status(|s| s.economy = economy_on);
+            if economy_on {
                 info!(
                     "{address}: economy mode ({} kbps, {} fps)",
-                    cfg.economy.kbps, cfg.economy.fps
+                    economy.kbps, economy.fps
                 );
             }
+            *link.stats.lock().unwrap_or_else(|e| e.into_inner()) = LinkStats::default();
             let client = ClientConfig {
-                server,
-                token: cfg.token.clone(),
+                server: ip,
+                token: server.token.clone(),
                 capabilities: Capabilities {
                     decoders: vec![Codec::Hevc],
                     max_monitors: MAX_MONITORS,
                     audio: false,
                     mic: false,
-                    max_kbps: if economy { cfg.economy.kbps } else { 0 },
-                    max_refresh_mhz: if economy { cfg.economy.fps * 1000 } else { 0 },
-                    reliable_video: economy,
+                    max_kbps: if economy_on { economy.kbps } else { 0 },
+                    max_refresh_mhz: if economy_on { economy.fps * 1000 } else { 0 },
+                    reliable_video: economy_on,
                 },
+                stats: Some(link.stats.clone()),
             };
             let on_layout = |monitors: &[MonitorInfo]| {
+                // The first Layout comes right after the handshake.
+                link.set_status(|s| {
+                    s.connected = true;
+                    s.error = None;
+                });
                 let _ = layout_tx.try_send(monitors.to_vec());
             };
-            rt.block_on(run_client(client, &mut outgoing, on_layout, |id, f| {
-                // Frames arrive continuously (server keep-alive), so this ends
-                // the session within a frame of going invisible.
-                if stop.load(Ordering::SeqCst) || !active.load(Ordering::SeqCst) {
+            let session = run_client(client, &mut outgoing, on_layout, |id, f| {
+                if changed() {
                     return Delivery::Closed;
                 }
                 // No decoder (yet) for this monitor: drop, resync on its IDR.
@@ -346,20 +421,31 @@ fn network_loop(
                 // Reliable stream: frames come in bursts after a stall and
                 // none may be dropped — wait for the decoder instead (that
                 // also holds the stream back, so the server skips frames).
-                if economy {
+                if economy_on {
                     return match tx.send(f) {
                         Ok(()) => Delivery::Accepted,
                         Err(_) => Delivery::Busy,
                     };
                 }
-                match Some(tx.try_send(f)) {
-                    Some(Ok(())) => Delivery::Accepted,
-                    Some(Err(TrySendError::Full(_) | TrySendError::Disconnected(_))) | None => {
-                        Delivery::Busy
-                    }
+                match tx.try_send(f) {
+                    Ok(()) => Delivery::Accepted,
+                    Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => Delivery::Busy,
                 }
-            }))
+            });
+            // Also while connecting or without frames (dropping the session
+            // closes the connection).
+            rt.block_on(async {
+                tokio::select! {
+                    r = session => r,
+                    () = async {
+                        while !changed() {
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                        }
+                    } => Ok(()),
+                }
+            })
         })();
+        let retargeted = link.lock().generation != generation;
         match result {
             Ok(()) => {
                 info!("session with {address} ended");
@@ -367,12 +453,67 @@ fn network_loop(
             }
             Err(e) => {
                 warn!("{address}: {e:#}");
-                next += 1;
+                link.set_status(|s| s.error = Some(format!("{e:#}")));
+                next = index + 1;
             }
         }
-        if !stop.load(Ordering::SeqCst) && active.load(Ordering::SeqCst) {
+        link.set_status(|s| s.connected = false);
+        if retargeted {
+            next = 0;
+        } else if !stop.load(Ordering::SeqCst) && active.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_secs(1)); // then reconnect
         }
+    }
+}
+
+/// Which server to stream from, chosen on the control panel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Target {
+    /// Index into the configured servers.
+    pub server: usize,
+    /// Index into its addresses; `None` = try them in order.
+    pub route: Option<usize>,
+    pub economy: EconomyMode,
+    /// False: stay disconnected.
+    pub connect: bool,
+}
+
+/// How the link is doing, for the control panel.
+#[derive(Debug, Clone, Default)]
+pub struct Status {
+    /// Session established (a `Layout` arrived).
+    pub connected: bool,
+    /// Address (index) in use or being tried.
+    pub address: Option<usize>,
+    /// Economy stream on this session.
+    pub economy: bool,
+    /// Last failure, until a session succeeds.
+    pub error: Option<String>,
+    pub stats: LinkStats,
+}
+
+struct LinkState {
+    target: Target,
+    /// Bumped on every target change: the session in progress ends.
+    generation: u64,
+    status: Status,
+}
+
+struct Link {
+    servers: Vec<Server>,
+    /// Bitrate / fps ceilings of the economy stream.
+    economy: Economy,
+    state: Mutex<LinkState>,
+    stats: Arc<Mutex<LinkStats>>,
+}
+
+impl Link {
+    fn lock(&self) -> std::sync::MutexGuard<'_, LinkState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn set_status(&self, f: impl FnOnce(&mut Status)) {
+        f(&mut self.lock().status);
     }
 }
 
