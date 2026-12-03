@@ -1,6 +1,10 @@
 //! Control panel under the monitors: which server and route to stream
 //! from, economy, monitor modes, add/remove, mixed reality, recenter.
 //!
+//! Click the status line to fold it into just that line (a strip with the
+//! connection overlay) and the strip to unfold it again; ≡ on the left
+//! controller does the same.
+//!
 //! Drawn with egui into a GL swapchain (only when something changed) and
 //! shown as a quad layer, tilted towards the user. Pointing: a controller's
 //! aim ray, trigger = click; a beam (a thin quad) shows the ray while it
@@ -30,6 +34,11 @@ const PIXELS_PER_POINT: f32 = 2.0;
 /// Below the monitors, a bit closer than them, facing the eyes.
 const GAP_BELOW_M: f32 = 0.04;
 const CLOSER: f32 = 0.8;
+/// Height of the folded panel (the status strip), pixels.
+const STRIP_H_PX: u32 = 72;
+/// Whether `imageRect` counts rows from the bottom of a GL image (GL's
+/// convention; egui's top row is the image's last row).
+const RECT_FROM_BOTTOM: bool = true;
 /// Beam thickness, metres.
 const BEAM_WIDTH_M: f32 = 0.004;
 
@@ -66,6 +75,8 @@ pub enum Action {
     SetCurve(f32),
     /// New distance to the monitors, metres.
     SetDistance(f32),
+    /// The panel was opened / hidden.
+    SetOpen(bool),
 }
 
 /// Distance steps and limits, metres.
@@ -130,6 +141,78 @@ pub struct Panel {
     drawn: Option<String>,
     /// Something is drawn into the swapchain (it can be shown).
     ready: bool,
+    /// Whole panel, or just the tab to open it.
+    open: bool,
+    /// `open` as last drawn (the image matches it).
+    drawn_open: bool,
+}
+
+/// The part of the swapchain image shown: the whole panel or the tab.
+#[derive(Debug, Clone, Copy)]
+struct Region {
+    /// Pixels, egui orientation (origin top left).
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+}
+
+impl Region {
+    fn size_m(self) -> (f32, f32) {
+        (
+            self.w as f32 / WIDTH_PX as f32 * WIDTH_M,
+            self.h as f32 / HEIGHT_PX as f32 * HEIGHT_M,
+        )
+    }
+
+    /// Centre in panel-local metres (x right, y up).
+    fn centre_m(self) -> (f32, f32) {
+        let cx = (self.x as f32 + self.w as f32 / 2.0) / WIDTH_PX as f32 - 0.5;
+        let cy = 0.5 - (self.y as f32 + self.h as f32 / 2.0) / HEIGHT_PX as f32;
+        (cx * WIDTH_M, cy * HEIGHT_M)
+    }
+
+    /// Placement of a quad showing just this region.
+    fn pose(self, at: Placement) -> xr::Posef {
+        let (cx, cy) = self.centre_m();
+        let offset = rot(
+            at.pose.orientation,
+            xr::Vector3f {
+                x: cx,
+                y: cy,
+                z: 0.0,
+            },
+        );
+        xr::Posef {
+            orientation: at.pose.orientation,
+            position: add(at.pose.position, offset),
+        }
+    }
+
+    fn rect_points(self) -> egui::Rect {
+        egui::Rect::from_min_size(
+            Pos2::new(self.x as f32, self.y as f32) / PIXELS_PER_POINT,
+            Vec2::new(self.w as f32, self.h as f32) / PIXELS_PER_POINT,
+        )
+    }
+}
+
+fn region(open: bool) -> Region {
+    if open {
+        Region {
+            x: 0,
+            y: 0,
+            w: WIDTH_PX,
+            h: HEIGHT_PX,
+        }
+    } else {
+        Region {
+            x: 0,
+            y: 0,
+            w: WIDTH_PX,
+            h: STRIP_H_PX,
+        }
+    }
 }
 
 /// Where the panel is this frame, for drawing and hit-testing.
@@ -149,6 +232,7 @@ struct Hit {
 impl Panel {
     /// Needs the EGL context of the session current on this thread.
     pub fn new(
+        open: bool,
         session: &xr::Session<xr::OpenGlEs>,
         get_proc_address: impl Fn(&str) -> *const std::ffi::c_void,
     ) -> Res<Self> {
@@ -233,6 +317,8 @@ impl Panel {
             hover: None,
             drawn: None,
             ready: false,
+            open,
+            drawn_open: open,
         })
     }
 
@@ -268,6 +354,14 @@ impl Panel {
         }
     }
 
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
+    pub fn set_open(&mut self, open: bool) {
+        self.open = open;
+    }
+
     /// Handles the pointers and redraws if needed. Returns the actions
     /// clicked and the beam to show (if a ray hits the panel).
     pub fn update(
@@ -280,7 +374,7 @@ impl Panel {
         // it pulls the trigger.
         let hits: Vec<Option<Hit>> = pointers
             .iter()
-            .map(|p| p.ray.and_then(|r| hit(at, r)))
+            .map(|p| p.ray.and_then(|r| hit(at, region(self.drawn_open), r)))
             .collect();
         if hits[self.hand].is_none()
             || (pointers[1 - self.hand].trigger && hits[1 - self.hand].is_some())
@@ -328,14 +422,14 @@ impl Panel {
             .and_then(|(r, h)| beam(r, h.t));
 
         // Redraw only on input, a change of what's shown, or egui asking.
-        let shown = fingerprint(model, self.selected);
+        let shown = fingerprint(model, self.selected) + &self.open.to_string();
         let wanted = !events.is_empty()
             || self.drawn.as_deref() != Some(shown.as_str())
             || self.ctx.has_requested_repaint();
         let mut actions = Vec::new();
         if wanted {
             actions = self.draw(events, model)?;
-            self.drawn = Some(fingerprint(model, self.selected));
+            self.drawn = Some(fingerprint(model, self.selected) + &self.open.to_string());
         }
         Ok((actions, beam))
     }
@@ -359,8 +453,13 @@ impl Panel {
         let mut actions = Vec::new();
         let hover = self.hover;
         let selected = &mut self.selected;
+        let open = self.open;
         let out = self.ctx.run_ui(raw, |ui| {
-            contents(ui, model, selected, &mut actions);
+            if open {
+                contents(ui, model, selected, &mut actions);
+            } else {
+                strip(ui, region(false).rect_points(), model, &mut actions);
+            }
             if let Some(p) = hover {
                 ui.ctx()
                     .layer_painter(egui::LayerId::new(
@@ -400,6 +499,13 @@ impl Panel {
             .release_image()
             .map_err(err("panel release"))?;
         self.ready = true;
+        self.drawn_open = open;
+        // A click on the status line / strip switches what's drawn next frame.
+        for a in &actions {
+            if let Action::SetOpen(o) = a {
+                self.open = *o;
+            }
+        }
         Ok(actions)
     }
 
@@ -409,16 +515,37 @@ impl Panel {
         at: Placement,
         space: &'a xr::Space,
     ) -> Option<xr::CompositionLayerQuad<'a, xr::OpenGlEs>> {
+        let r = region(self.drawn_open);
+        let (w, h) = r.size_m();
+        let y = if RECT_FROM_BOTTOM {
+            HEIGHT_PX - r.y - r.h
+        } else {
+            r.y
+        };
         self.ready.then(|| {
             xr::CompositionLayerQuad::new()
                 .space(space)
                 .layer_flags(xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA)
                 .eye_visibility(xr::EyeVisibility::BOTH)
-                .sub_image(full(&self.swapchain, WIDTH_PX, HEIGHT_PX))
-                .pose(at.pose)
+                .sub_image(
+                    xr::SwapchainSubImage::new()
+                        .swapchain(&self.swapchain)
+                        .image_array_index(0)
+                        .image_rect(xr::Rect2Di {
+                            offset: xr::Offset2Di {
+                                x: r.x as i32,
+                                y: y as i32,
+                            },
+                            extent: xr::Extent2Di {
+                                width: r.w as i32,
+                                height: r.h as i32,
+                            },
+                        }),
+                )
+                .pose(r.pose(at))
                 .size(xr::Extent2Df {
-                    width: WIDTH_M,
-                    height: HEIGHT_M,
+                    width: w,
+                    height: h,
                 })
         })
     }
@@ -479,10 +606,11 @@ unsafe fn bind_target(gl: &glow::Context, fbo: glow::Framebuffer, image: u32, sr
     }
 }
 
-/// Where `ray` meets the panel, if it does (from the front).
-fn hit(at: Placement, ray: Ray) -> Option<Hit> {
+/// Where `ray` meets the shown region of the panel, if it does (from the
+/// front).
+fn hit(at: Placement, r: Region, ray: Ray) -> Option<Hit> {
     let inv = conj(at.pose.orientation);
-    let p = at.pose.position;
+    let p = r.pose(at).position;
     let o = rot(inv, sub(ray.origin, p));
     let d = rot(inv, ray.dir);
     // local panel plane z = 0, front side +z
@@ -491,15 +619,16 @@ fn hit(at: Placement, ray: Ray) -> Option<Hit> {
     }
     let t = -o.z / d.z;
     let (x, y) = (o.x + d.x * t, o.y + d.y * t);
-    let (u, v) = (x / WIDTH_M + 0.5, 0.5 - y / HEIGHT_M);
+    let (w, h) = r.size_m();
+    let (u, v) = (x / w + 0.5, 0.5 - y / h);
     if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
         return None;
     }
     Some(Hit {
         t,
         pos: Pos2::new(
-            u * WIDTH_PX as f32 / PIXELS_PER_POINT,
-            v * HEIGHT_PX as f32 / PIXELS_PER_POINT,
+            (r.x as f32 + u * r.w as f32) / PIXELS_PER_POINT,
+            (r.y as f32 + v * r.h as f32) / PIXELS_PER_POINT,
         ),
     })
 }
@@ -531,10 +660,68 @@ fn beam(ray: Ray, t: f32) -> Option<(xr::Posef, xr::Extent2Df)> {
     ))
 }
 
+/// Panel background.
+const FILL: Color32 = Color32::from_rgba_premultiplied(16, 17, 21, 225);
+
+/// The folded panel: just the status line; a click unfolds it.
+fn strip(ui: &mut egui::Ui, rect: egui::Rect, m: &Model, actions: &mut Vec<Action>) {
+    let inner = rect.shrink(2.0);
+    ui.painter().rect_filled(inner, 14.0, FILL);
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(inner.shrink2(Vec2::new(16.0, 0.0)))
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    status_line(&mut child, m);
+    let id = egui::Id::NULL.with("strip");
+    if ui.interact(inner, id, egui::Sense::click()).clicked() {
+        actions.push(Action::SetOpen(true));
+    }
+}
+
+/// Connection dot, server · route, stats.
+fn status_line(ui: &mut egui::Ui, m: &Model) {
+    let (t, st) = (m.target, m.status);
+    let server = m.servers.get(t.server);
+    let (dot, text) = match (t.connect, st.connected) {
+        (false, _) => (Color32::GRAY, "Отключено".to_owned()),
+        (true, true) => (
+            Color32::from_rgb(90, 200, 110),
+            format!(
+                "{} · {}",
+                server.map_or("?", |s| s.name.as_str()),
+                route_label(server, st.address)
+            ),
+        ),
+        (true, false) => (
+            Color32::from_rgb(230, 180, 60),
+            format!(
+                "Подключение: {} · {}…",
+                server.map_or("?", |s| s.name.as_str()),
+                route_label(server, st.address)
+            ),
+        ),
+    };
+    let (r, _) = ui.allocate_exact_size(Vec2::splat(14.0), egui::Sense::hover());
+    ui.painter().circle_filled(r.center(), 6.0, dot);
+    ui.label(RichText::new(text).strong());
+    if t.connect && st.connected {
+        let s = st.stats;
+        let mut line = format!("{:.0} fps · {:.1} Мбит/с", s.fps, s.mbps);
+        if s.rtt_ms.is_finite() {
+            line += &format!(" · {:.0} мс", s.rtt_ms);
+        }
+        if st.economy {
+            line += " · эконом";
+        }
+        ui.label(RichText::new(line).color(Color32::LIGHT_GRAY));
+    }
+}
+
 /// The panel's widgets.
 fn contents(ui: &mut egui::Ui, m: &Model, selected: &mut MonitorId, actions: &mut Vec<Action>) {
     let frame = egui::Frame::default()
-        .fill(Color32::from_rgba_premultiplied(16, 17, 21, 225))
+        .fill(FILL)
         .corner_radius(18.0)
         .inner_margin(16.0);
     frame.show(ui, |ui| {
@@ -543,40 +730,12 @@ fn contents(ui: &mut egui::Ui, m: &Model, selected: &mut MonitorId, actions: &mu
         let st = m.status;
         let server = m.servers.get(t.server);
 
-        // Status line
+        // Status line; a click on it folds the panel.
         ui.horizontal(|ui| {
-            let (dot, text) = match (t.connect, st.connected) {
-                (false, _) => (Color32::GRAY, "Отключено".to_owned()),
-                (true, true) => (
-                    Color32::from_rgb(90, 200, 110),
-                    format!(
-                        "{} · {}",
-                        server.map_or("?", |s| s.name.as_str()),
-                        route_label(server, st.address)
-                    ),
-                ),
-                (true, false) => (
-                    Color32::from_rgb(230, 180, 60),
-                    format!(
-                        "Подключение: {} · {}…",
-                        server.map_or("?", |s| s.name.as_str()),
-                        route_label(server, st.address)
-                    ),
-                ),
-            };
-            let (r, _) = ui.allocate_exact_size(Vec2::splat(14.0), egui::Sense::hover());
-            ui.painter().circle_filled(r.center(), 6.0, dot);
-            ui.label(RichText::new(text).strong());
-            if t.connect && st.connected {
-                let s = st.stats;
-                let mut line = format!("{:.0} fps · {:.1} Мбит/с", s.fps, s.mbps);
-                if s.rtt_ms.is_finite() {
-                    line += &format!(" · {:.0} мс", s.rtt_ms);
-                }
-                if st.economy {
-                    line += " · эконом";
-                }
-                ui.label(RichText::new(line).color(Color32::LIGHT_GRAY));
+            let status = ui.scope(|ui| status_line(ui, m)).response.rect;
+            let id = egui::Id::NULL.with("status");
+            if ui.interact(status, id, egui::Sense::click()).clicked() {
+                actions.push(Action::SetOpen(false));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let label = if t.connect {

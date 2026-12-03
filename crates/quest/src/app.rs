@@ -232,7 +232,7 @@ fn run(app: &AndroidApp) -> Res<()> {
 
     let controls = crate::controls::Controls::new(&instance, &session)?;
     // The control panel draws with GL in our (current) EGL context.
-    let mut panel = ctl_panel::Panel::new(&session, |name| {
+    let mut panel = ctl_panel::Panel::new(choice.panel_open, &session, |name| {
         egl.get_proc_address(name)
             .map_or(ptr::null(), |f| f as *const c_void)
     })?;
@@ -408,6 +408,12 @@ fn run(app: &AndroidApp) -> Res<()> {
             distance: geometry.distance,
             curve: geometry.curve,
         };
+        if input.toggle_panel {
+            panel.set_open(!panel.is_open());
+            choice.panel_open = panel.is_open();
+            save_choice(&config_dir, video.as_ref(), &choice);
+            let _ = controls.buzz(&session);
+        }
         let (actions, beam) = if state.should_render {
             panel.update(panel_at, &input.pointers, &model)?
         } else {
@@ -439,6 +445,10 @@ fn run(app: &AndroidApp) -> Res<()> {
                 Action::RemoveMonitor(id) => remove_monitor = Some(id),
                 Action::SetPassthrough(on) => toggle_passthrough |= on != mixed_reality,
                 Action::Recenter => recenter = true,
+                Action::SetOpen(open) => {
+                    choice.panel_open = open;
+                    save_choice(&config_dir, video.as_ref(), &choice);
+                }
                 Action::SetDistance(d) => {
                     geometry.distance = d;
                     choice.distance = d;

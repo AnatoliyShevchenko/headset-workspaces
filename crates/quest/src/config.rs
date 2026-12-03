@@ -137,6 +137,8 @@ pub struct Choice {
     pub curve: f32,
     /// Distance to the monitors, metres.
     pub distance: f32,
+    /// The control panel is open (else just its tab).
+    pub panel_open: bool,
 }
 
 pub struct Config {
@@ -263,6 +265,7 @@ impl Config {
             width,
             curve,
             distance,
+            panel_open: true,
         };
         // The panel's last choice, as long as it still fits the config.
         for (k, v) in read_lines(&dir.join("panel")).unwrap_or_default() {
@@ -278,6 +281,7 @@ impl Config {
                 "width" => choice.width = v.parse().unwrap_or(choice.width),
                 "curve" => choice.curve = v.parse().unwrap_or(choice.curve),
                 "distance" => choice.distance = v.parse().unwrap_or(choice.distance),
+                "panel_open" => choice.panel_open = on_off(&k, &v).unwrap_or(choice.panel_open),
                 _ => {}
             }
         }
@@ -315,6 +319,7 @@ pub fn save_choice(dir: &Path, servers: &[Server], c: &Choice) -> Result<()> {
     text += &format!("width={:.2}\n", c.width);
     text += &format!("curve={:.2}\n", c.curve);
     text += &format!("distance={:.2}\n", c.distance);
+    text += &format!("panel_open={}\n", if c.panel_open { "on" } else { "off" });
     let path = dir.join("panel");
     let tmp = dir.join("panel.tmp");
     std::fs::write(&tmp, text)?;

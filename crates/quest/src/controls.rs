@@ -11,7 +11,8 @@
 //!   at (not VR-1) — a hold, because grip + Y happens by accident when
 //!   picking the controllers up.
 //!
-//! Either hand: point at the control panel and pull the trigger.
+//! Either hand: point at the control panel and pull the trigger; ≡ (left
+//! menu button) hides / shows it.
 //!
 //! Every action is confirmed by a short vibration.
 
@@ -31,6 +32,7 @@ pub struct Controls {
     aim: [xr::Action<xr::Posef>; 2],
     aim_space: [xr::Space; 2],
     trigger: [xr::Action<bool>; 2],
+    menu: xr::Action<bool>,
     /// Since when grip + Y is held, and whether that hold already fired.
     y_hold: std::cell::Cell<(Option<std::time::Instant>, bool)>,
 }
@@ -65,6 +67,7 @@ pub struct Input {
     pub remove_monitor: bool,
     /// Left, right.
     pub pointers: [Pointer; 2],
+    pub toggle_panel: bool,
 }
 
 type Res<T> = Result<T, String>;
@@ -106,6 +109,7 @@ impl Controls {
             action("trigger_left", "Left trigger")?,
             action("trigger_right", "Right trigger")?,
         ];
+        let menu = action("toggle_panel", "Show / hide the panel")?;
 
         let path = |p: &str| instance.string_to_path(p).map_err(err("string_to_path"));
         instance
@@ -126,6 +130,7 @@ impl Controls {
                     xr::Binding::new(&aim[1], path("/user/hand/right/input/aim/pose")?),
                     xr::Binding::new(&trigger[0], path("/user/hand/left/input/trigger/value")?),
                     xr::Binding::new(&trigger[1], path("/user/hand/right/input/trigger/value")?),
+                    xr::Binding::new(&menu, path("/user/hand/left/input/menu/click")?),
                 ],
             )
             .map_err(err("suggest bindings"))?;
@@ -150,6 +155,7 @@ impl Controls {
             aim,
             aim_space,
             trigger,
+            menu,
             y_hold: Default::default(),
         })
     }
@@ -202,6 +208,7 @@ impl Controls {
         }
         Ok(Input {
             pointers,
+            toggle_panel: pressed(&self.menu)?,
             next_mode: right_held && pressed(&self.a)?,
             prev_mode: right_held && pressed(&self.b)?,
             recenter: !right_held && stick,
