@@ -10,6 +10,8 @@ mod config;
 #[cfg(target_os = "android")]
 mod controls;
 #[cfg(target_os = "android")]
+mod mic;
+#[cfg(target_os = "android")]
 mod panel;
 #[cfg(target_os = "android")]
 mod video;

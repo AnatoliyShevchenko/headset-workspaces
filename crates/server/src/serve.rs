@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use anyhow::{Result, bail};
 use headset_workspaces_protocol::video::packetize;
-use headset_workspaces_protocol::{Control, MonitorId, MonitorInfo, PROTOCOL_VERSION};
+use headset_workspaces_protocol::{Control, Media, MonitorId, MonitorInfo, PROTOCOL_VERSION};
 use headset_workspaces_transport::{
     ControlReceiver, ControlSender, MediaChannel, ReliableSender, Server, Session,
 };
@@ -247,6 +247,8 @@ async fn stream(
 ) -> Result<()> {
     let mut frame_ids: HashMap<MonitorId, u32> = HashMap::new();
     let mut stats = SendStats::new();
+    // The headset microphone, while the client has it on.
+    let mut mic: Option<crate::mic::VirtualMic> = None;
     let (mut rx, mut writer) = match frames {
         Frames::Datagrams(rx) => (Some(rx), None),
         Frames::Reliable(w) => (None, Some(w)),
@@ -289,6 +291,16 @@ async fn stream(
             }
             msg = ctl_rx.recv() => match msg? {
                 Some(Control::RecoveryRequest { monitor_id }) => monitors.request_idr(monitor_id),
+                Some(Control::Mic { on }) => {
+                    if on && mic.is_none() {
+                        match tokio::task::block_in_place(crate::mic::VirtualMic::create) {
+                            Ok(m) => mic = Some(m),
+                            Err(e) => tracing::warn!("headset microphone: {e:#}"),
+                        }
+                    } else if !on {
+                        tokio::task::block_in_place(|| drop(mic.take()));
+                    }
+                }
                 Some(Control::Ping { seq, client_time }) => {
                     ctl_tx.send(&Control::Pong { seq, client_time, server_time: now_us() }).await?;
                 }
@@ -321,6 +333,11 @@ async fn stream(
                 Some(other) => tracing::debug!("ignoring {other:?}"),
                 None => return Ok(()),
             },
+            m = media.recv() => {
+                if let (Media::Mic(p), Some(mic)) = (m?, mic.as_mut()) {
+                    mic.push(&p);
+                }
+            }
             r = media.closed() => return r,
         }
     }

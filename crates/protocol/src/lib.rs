@@ -9,12 +9,12 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 pub mod video;
 
 /// Bumped on every incompatible change; checked in the handshake.
-pub const PROTOCOL_VERSION: u32 = 5;
+pub const PROTOCOL_VERSION: u32 = 6;
 
 /// QUIC ALPN identifier.
 /// Carries the protocol version, so a mismatched peer fails the TLS
 /// handshake instead of misparsing messages (keep in sync, see test).
-pub const ALPN: &[u8] = b"headset-workspaces/5";
+pub const ALPN: &[u8] = b"headset-workspaces/6";
 
 /// Default server UDP port.
 pub const DEFAULT_PORT: u16 = 47800;
@@ -131,6 +131,12 @@ pub enum Control {
     FocusHint {
         monitor_id: Option<MonitorId>,
     },
+    /// Client → server: headset microphone on / off. On: the server
+    /// creates a virtual microphone (and makes it the default source)
+    /// fed by `Media::Mic`; off: removes it.
+    Mic {
+        on: bool,
+    },
     /// Client app lost or regained XR focus (TZ §7.5).
     ClientFocus {
         focused: bool,
@@ -167,17 +173,29 @@ pub enum Media {
         shape_id: u32,
         timestamp: Timestamp,
     },
-    Audio {
-        seq: u32,
-        timestamp: Timestamp,
-        opus: Vec<u8>,
-    },
-    Mic {
-        seq: u32,
-        timestamp: Timestamp,
-        opus: Vec<u8>,
-    },
+    /// Server → client: desktop sound.
+    Audio(AudioPacket),
+    /// Client → server: the headset microphone (while `Control::Mic` is on).
+    Mic(AudioPacket),
     Stats(Stats),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AudioCodec {
+    /// Signed 16-bit little-endian PCM, 48 kHz, mono.
+    Pcm16Mono48k,
+    Opus,
+}
+
+/// One chunk of audio (~10 ms).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioPacket {
+    /// Consecutive per stream: gaps are losses.
+    pub seq: u32,
+    /// Capture time, sender's clock, µs.
+    pub timestamp: Timestamp,
+    pub codec: AudioCodec,
+    pub data: Vec<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

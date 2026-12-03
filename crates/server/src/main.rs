@@ -5,6 +5,7 @@ mod capture;
 mod cleanup;
 mod encode;
 mod keepalive;
+mod mic;
 mod pairing;
 mod physical;
 mod pipeline;
@@ -498,6 +499,7 @@ fn serve_cmd(args: Vec<String>) -> Result<()> {
     // Never leave a stray monitor behind (TZ §4.2) — nor one a killed
     // earlier run left.
     cleanup::recover_leftovers();
+    mic::remove_leftovers();
     ctrlc::set_handler(|| {
         cleanup::remove_all();
         std::process::exit(130);

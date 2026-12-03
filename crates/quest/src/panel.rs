@@ -27,9 +27,9 @@ use crate::video::{Status, Target};
 /// Panel size in metres and in pixels; egui works in points of
 /// `PIXELS_PER_POINT` pixels.
 const WIDTH_M: f32 = 0.96;
-const HEIGHT_M: f32 = 0.58;
+const HEIGHT_M: f32 = 0.62;
 const WIDTH_PX: u32 = 1536;
-const HEIGHT_PX: u32 = 928;
+const HEIGHT_PX: u32 = 992;
 const PIXELS_PER_POINT: f32 = 2.0;
 /// Below the monitors, a bit closer than them, facing the eyes.
 const GAP_BELOW_M: f32 = 0.04;
@@ -77,6 +77,8 @@ pub enum Action {
     SetDistance(f32),
     /// The panel was opened / hidden.
     SetOpen(bool),
+    /// Headset microphone on / off.
+    SetMic(bool),
 }
 
 /// Distance steps and limits, metres.
@@ -111,6 +113,8 @@ pub struct Model<'a> {
     pub distance: f32,
     /// Curvature radius, metres; 0 = flat.
     pub curve: f32,
+    /// Microphone: wanted / actually capturing.
+    pub mic: (bool, bool),
 }
 
 type Res<T> = Result<T, String>;
@@ -714,6 +718,9 @@ fn status_line(ui: &mut egui::Ui, m: &Model) {
         if st.economy {
             line += " · эконом";
         }
+        if m.mic.1 {
+            line += " · микрофон";
+        }
         ui.label(RichText::new(line).color(Color32::LIGHT_GRAY));
     }
 }
@@ -940,6 +947,20 @@ fn contents(ui: &mut egui::Ui, m: &Model, selected: &mut MonitorId, actions: &mu
                 });
                 ui.end_row();
 
+                ui.label("Звук");
+                ui.horizontal(|ui| {
+                    let (wanted, live) = m.mic;
+                    if ui.selectable_label(wanted, "Микрофон").clicked() {
+                        actions.push(Action::SetMic(!wanted));
+                    }
+                    if wanted && !live {
+                        ui.label(
+                            RichText::new("нужно разрешение / нет связи").color(Color32::GRAY),
+                        );
+                    }
+                });
+                ui.end_row();
+
                 ui.label("Вид");
                 ui.horizontal(|ui| {
                     if let Some(on) = m.passthrough
@@ -998,7 +1019,10 @@ fn fingerprint(m: &Model, selected: MonitorId) -> String {
             .map(|i| (i.id, i.width, i.height, i.scale_milli))
             .collect::<Vec<_>>(),
         m.passthrough,
-    ) + &format!("{:.2}/{:.2}/{:.2}", m.width, m.curve, m.distance)
+    ) + &format!(
+        "{:.2}/{:.2}/{:.2}/{:?}",
+        m.width, m.curve, m.distance, m.mic
+    )
 }
 
 // --- small vector maths -----------------------------------------------------

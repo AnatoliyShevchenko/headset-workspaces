@@ -232,6 +232,11 @@ fn run(app: &AndroidApp) -> Res<()> {
 
     let controls = crate::controls::Controls::new(&instance, &session)?;
     // The control panel draws with GL in our (current) EGL context.
+    // Headset microphone: wanted (panel), capturing only while visible.
+    let mut mic: Option<crate::mic::Mic> = None;
+    let mut mic_wanted = false;
+    let mut visible_now = false;
+    let mut mic_checked = std::time::Instant::now();
     let mut panel = ctl_panel::Panel::new(choice.panel_open, &session, |name| {
         egl.get_proc_address(name)
             .map_or(ptr::null(), |f| f as *const c_void)
@@ -287,6 +292,7 @@ fn run(app: &AndroidApp) -> Res<()> {
                     if let Some(v) = &video {
                         v.set_active(visible);
                     }
+                    visible_now = visible;
                     match s.state() {
                         xr::SessionState::READY => {
                             session
@@ -407,6 +413,7 @@ fn run(app: &AndroidApp) -> Res<()> {
             width: geometry.width_1080p,
             distance: geometry.distance,
             curve: geometry.curve,
+            mic: (mic_wanted, mic.is_some()),
         };
         if input.toggle_panel {
             panel.set_open(!panel.is_open());
@@ -445,6 +452,24 @@ fn run(app: &AndroidApp) -> Res<()> {
                 Action::RemoveMonitor(id) => remove_monitor = Some(id),
                 Action::SetPassthrough(on) => toggle_passthrough |= on != mixed_reality,
                 Action::Recenter => recenter = true,
+                Action::SetMic(on) => {
+                    mic_wanted = on;
+                    if let Some(v) = &video {
+                        v.set_mic(on);
+                    }
+                    if on {
+                        // Asks for the permission if needed (system dialog).
+                        match jni_env(app)
+                            .and_then(|env| crate::mic::has_permission(app, env, true))
+                        {
+                            Ok(_) => {}
+                            Err(e) => warn!("mic permission: {e}"),
+                        }
+                        mic_checked = std::time::Instant::now();
+                    } else {
+                        mic = None;
+                    }
+                }
                 Action::SetOpen(open) => {
                     choice.panel_open = open;
                     save_choice(&config_dir, video.as_ref(), &choice);
@@ -463,6 +488,25 @@ fn run(app: &AndroidApp) -> Res<()> {
                     geometry.width_1080p = w;
                     choice.width = w;
                     save_choice(&config_dir, video.as_ref(), &choice);
+                }
+            }
+        }
+        // Capture only while wanted and visible (the system shows the mic
+        // indicator); once the permission is there.
+        if !(mic_wanted && visible_now) {
+            mic = None;
+        } else if mic.is_none()
+            && let Some(v) = &video
+            && mic_checked.elapsed() >= Duration::from_secs(1)
+        {
+            mic_checked = std::time::Instant::now();
+            let granted = jni_env(app)
+                .and_then(|env| crate::mic::has_permission(app, env, false))
+                .unwrap_or(false);
+            if granted {
+                match crate::mic::Mic::start(v.mic_sender()) {
+                    Ok(m) => mic = Some(m),
+                    Err(e) => warn!("{e}"),
                 }
             }
         }

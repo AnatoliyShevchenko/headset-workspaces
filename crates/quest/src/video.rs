@@ -48,6 +48,10 @@ pub struct Video {
     slow: Arc<AtomicBool>,
     /// Which server / route to use and how that's going (control panel).
     link: Arc<Link>,
+    /// Microphone chunks to send (see `crate::mic`).
+    mic_tx: UnboundedSender<Vec<u8>>,
+    /// The microphone is on (re-announced to the server on every session).
+    mic_on: Arc<AtomicBool>,
     network: Option<JoinHandle<()>>,
     decoders: HashMap<MonitorId, Decoder>,
     /// Where the network thread sends each monitor's frames.
@@ -138,20 +142,28 @@ impl Video {
         let (commands, outgoing) = unbounded_channel();
         let active = Arc::new(AtomicBool::new(false));
         let slow = Arc::new(AtomicBool::new(false));
+        let (mic_tx, mic_rx) = unbounded_channel();
+        let mic_on = Arc::new(AtomicBool::new(false));
         let network = {
             let (stop, routes) = (stop.clone(), routes.clone());
             let (active, slow, link) = (active.clone(), slow.clone(), link.clone());
+            let net = Net {
+                outgoing,
+                commands: commands.clone(),
+                mic: mic_rx,
+                mic_on: mic_on.clone(),
+            };
             std::thread::Builder::new()
                 .name("network".into())
-                .spawn(move || {
-                    network_loop(&link, routes, layout_tx, outgoing, &stop, &active, &slow)
-                })?
+                .spawn(move || network_loop(&link, routes, layout_tx, net, &stop, &active, &slow))?
         };
         Ok(Self {
             stop,
             active,
             slow,
             link,
+            mic_tx,
+            mic_on,
             network: Some(network),
             decoders: HashMap::new(),
             routes,
@@ -192,6 +204,17 @@ impl Video {
             st.target = target;
             st.generation += 1;
         }
+    }
+
+    /// Where the microphone puts its chunks.
+    pub fn mic_sender(&self) -> UnboundedSender<Vec<u8>> {
+        self.mic_tx.clone()
+    }
+
+    /// Tells the server to create / remove its virtual microphone.
+    pub fn set_mic(&self, on: bool) {
+        self.mic_on.store(on, Ordering::SeqCst);
+        let _ = self.commands.send(Control::Mic { on });
     }
 
     pub fn status(&self) -> Status {
@@ -316,11 +339,20 @@ impl Video {
     }
 }
 
+/// What the network thread receives from the app.
+struct Net {
+    outgoing: UnboundedReceiver<Control>,
+    /// The sending end of `outgoing`, to queue the microphone state.
+    commands: UnboundedSender<Control>,
+    mic: UnboundedReceiver<Vec<u8>>,
+    mic_on: Arc<AtomicBool>,
+}
+
 fn network_loop(
     link: &Link,
     routes: Routes,
     layout_tx: SyncSender<Vec<MonitorInfo>>,
-    mut outgoing: UnboundedReceiver<Control>,
+    net: Net,
     stop: &AtomicBool,
     active: &AtomicBool,
     slow: &AtomicBool,
@@ -332,6 +364,12 @@ fn network_loop(
         Ok(rt) => rt,
         Err(e) => return error!("tokio: {e}"),
     };
+    let Net {
+        mut outgoing,
+        commands,
+        mut mic,
+        mic_on,
+    } = net;
     // With automatic routing: which address to try next — back to the first
     // after a session that ended normally, on to the next after a failure.
     let mut next = 0usize;
@@ -352,8 +390,12 @@ fn network_loop(
             std::thread::sleep(Duration::from_millis(100));
             continue;
         };
-        // Commands from before a disconnect (e.g. a mode switch) are stale.
+        // Commands from before a disconnect (e.g. a mode switch) are stale;
+        // the microphone state is not.
         while outgoing.try_recv().is_ok() {}
+        if mic_on.load(Ordering::SeqCst) {
+            let _ = commands.send(Control::Mic { on: true });
+        }
         let n = server.addresses.len().max(1);
         let index = target.route.unwrap_or(next) % n;
         let address = server.addresses[index].clone();
@@ -405,7 +447,7 @@ fn network_loop(
                 });
                 let _ = layout_tx.try_send(monitors.to_vec());
             };
-            let session = run_client(client, &mut outgoing, on_layout, |id, f| {
+            let session = run_client(client, &mut outgoing, Some(&mut mic), on_layout, |id, f| {
                 if changed() {
                     return Delivery::Closed;
                 }

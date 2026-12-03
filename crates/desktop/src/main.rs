@@ -69,6 +69,7 @@ fn main() -> Result<()> {
     let result = rt.block_on(run_client(
         cfg,
         &mut outgoing,
+        None,
         |_| {},
         |monitor, f| {
             // One window: only VR-1 goes to the player.

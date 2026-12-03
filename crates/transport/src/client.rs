@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use headset_workspaces_protocol::video::{Frame, Reassembled, Reassembler};
 use headset_workspaces_protocol::{
-    Capabilities, Control, DEFAULT_PORT, Media, MonitorId, MonitorInfo, PROTOCOL_VERSION,
+    AudioCodec, AudioPacket, Capabilities, Control, DEFAULT_PORT, Media, MonitorId, MonitorInfo,
+    PROTOCOL_VERSION,
 };
 
 /// Don't ask for IDRs more often than this; one IDR fixes everything.
@@ -70,9 +71,12 @@ pub fn resolve(target: &str) -> Result<SocketAddr> {
 /// `outgoing` carries client-initiated control messages (e.g. `SetMode`);
 /// `on_layout` gets the server's monitor list (sizes decide the decoder
 /// and surface setup); `sink` gets every complete, decodable frame.
+/// `mic` carries 10 ms chunks of s16 mono 48 kHz microphone audio to send
+/// (while the server has the mic on, see `Control::Mic`).
 pub async fn run_client(
     cfg: ClientConfig,
     outgoing: &mut tokio::sync::mpsc::UnboundedReceiver<Control>,
+    mut mic: Option<&mut tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>>,
     mut on_layout: impl FnMut(&[MonitorInfo]),
     mut sink: impl FnMut(MonitorId, Frame) -> Delivery,
 ) -> Result<()> {
@@ -119,6 +123,11 @@ pub async fn run_client(
         tokio::time::interval_at(tokio::time::Instant::now() + REPORT_EVERY, REPORT_EVERY);
     let mut stats = Stats::default();
     let mut seq = 0u32;
+    let mut mic_seq = 0u32;
+    // Audio captured before this session is stale.
+    if let Some(m) = mic.as_deref_mut() {
+        while m.try_recv().is_ok() {}
+    }
 
     loop {
         // At start (or after loss) keep asking until a key frame shows up.
@@ -192,6 +201,20 @@ pub async fn run_client(
                 None => return Ok(()),
             },
             Some(msg) = outgoing.recv() => ctl_tx.send(&msg).await?,
+            Some(data) = async {
+                match mic.as_deref_mut() {
+                    Some(m) => m.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                media.send(&Media::Mic(AudioPacket {
+                    seq: mic_seq,
+                    timestamp: now_us(),
+                    codec: AudioCodec::Pcm16Mono48k,
+                    data,
+                }))?;
+                mic_seq = mic_seq.wrapping_add(1);
+            }
             _ = ping.tick() => {
                 seq += 1;
                 ctl_tx.send(&Control::Ping { seq, client_time: now_us() }).await?;
