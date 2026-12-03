@@ -249,6 +249,8 @@ async fn stream(
     let mut stats = SendStats::new();
     // The headset microphone, while the client has it on.
     let mut mic: Option<crate::mic::VirtualMic> = None;
+    // Desktop sound to the headset, while the client has it on.
+    let mut sound: Option<crate::sound::VirtualOutput> = None;
     let (mut rx, mut writer) = match frames {
         Frames::Datagrams(rx) => (Some(rx), None),
         Frames::Reliable(w) => (None, Some(w)),
@@ -291,6 +293,16 @@ async fn stream(
             }
             msg = ctl_rx.recv() => match msg? {
                 Some(Control::RecoveryRequest { monitor_id }) => monitors.request_idr(monitor_id),
+                Some(Control::Audio { on }) => {
+                    if on && sound.is_none() {
+                        match tokio::task::block_in_place(|| crate::sound::VirtualOutput::create(media.clone())) {
+                            Ok(s) => sound = Some(s),
+                            Err(e) => tracing::warn!("sound to the headset: {e:#}"),
+                        }
+                    } else if !on {
+                        tokio::task::block_in_place(|| drop(sound.take()));
+                    }
+                }
                 Some(Control::Mic { on }) => {
                     if on && mic.is_none() {
                         match tokio::task::block_in_place(crate::mic::VirtualMic::create) {

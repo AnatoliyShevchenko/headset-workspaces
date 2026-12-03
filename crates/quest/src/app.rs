@@ -2,7 +2,7 @@ use std::ffi::c_void;
 use std::ptr;
 use std::time::Duration;
 
-use android_activity::{AndroidApp, MainEvent, PollEvent};
+use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent};
 use khronos_egl as egl;
 use log::{error, info, warn};
 use openxr as xr;
@@ -237,6 +237,13 @@ fn run(app: &AndroidApp) -> Res<()> {
     let mut mic_wanted = false;
     let mut visible_now = false;
     let mut mic_checked = std::time::Instant::now();
+    // Desktop sound: plays while wanted and visible.
+    let mut speaker: Option<crate::speaker::Speaker> = None;
+    if choice.sound
+        && let Some(v) = &video
+    {
+        v.set_sound(true);
+    }
     let mut panel = ctl_panel::Panel::new(choice.panel_open, &session, |name| {
         egl.get_proc_address(name)
             .map_or(ptr::null(), |f| f as *const c_void)
@@ -275,6 +282,12 @@ fn run(app: &AndroidApp) -> Res<()> {
                 quit = true;
             }
         });
+        // Key events (the volume buttons, a Bluetooth keyboard) queue up for
+        // us: hand them all back to the system, which then changes the
+        // volume. Unread, they freeze the app ("not responding").
+        if let Ok(mut events) = app.input_events_iter() {
+            while events.next(|_| InputStatus::Unhandled) {}
+        }
 
         while let Some(ev) = instance
             .poll_event(&mut events)
@@ -414,6 +427,7 @@ fn run(app: &AndroidApp) -> Res<()> {
             distance: geometry.distance,
             curve: geometry.curve,
             mic: (mic_wanted, mic.is_some()),
+            sound: (choice.sound, speaker.is_some()),
         };
         if input.toggle_panel {
             panel.set_open(!panel.is_open());
@@ -452,6 +466,13 @@ fn run(app: &AndroidApp) -> Res<()> {
                 Action::RemoveMonitor(id) => remove_monitor = Some(id),
                 Action::SetPassthrough(on) => toggle_passthrough |= on != mixed_reality,
                 Action::Recenter => recenter = true,
+                Action::SetSound(on) => {
+                    choice.sound = on;
+                    if let Some(v) = &video {
+                        v.set_sound(on);
+                    }
+                    save_choice(&config_dir, video.as_ref(), &choice);
+                }
                 Action::SetMic(on) => {
                     mic_wanted = on;
                     if let Some(v) = &video {
@@ -489,6 +510,16 @@ fn run(app: &AndroidApp) -> Res<()> {
                     choice.width = w;
                     save_choice(&config_dir, video.as_ref(), &choice);
                 }
+            }
+        }
+        if !(choice.sound && visible_now) {
+            speaker = None;
+        } else if speaker.is_none()
+            && let Some(v) = &video
+        {
+            match crate::speaker::Speaker::start(v.jitter()) {
+                Ok(s) => speaker = Some(s),
+                Err(e) => warn!("{e}"),
             }
         }
         // Capture only while wanted and visible (the system shows the mic

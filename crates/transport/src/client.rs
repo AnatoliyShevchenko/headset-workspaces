@@ -72,11 +72,13 @@ pub fn resolve(target: &str) -> Result<SocketAddr> {
 /// `on_layout` gets the server's monitor list (sizes decide the decoder
 /// and surface setup); `sink` gets every complete, decodable frame.
 /// `mic` carries 10 ms chunks of s16 mono 48 kHz microphone audio to send
-/// (while the server has the mic on, see `Control::Mic`).
+/// (while the server has the mic on, see `Control::Mic`); `on_audio` gets
+/// the desktop sound (`Control::Audio`).
 pub async fn run_client(
     cfg: ClientConfig,
     outgoing: &mut tokio::sync::mpsc::UnboundedReceiver<Control>,
     mut mic: Option<&mut tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>>,
+    mut on_audio: impl FnMut(AudioPacket),
     mut on_layout: impl FnMut(&[MonitorInfo]),
     mut sink: impl FnMut(MonitorId, Frame) -> Delivery,
 ) -> Result<()> {
@@ -151,7 +153,14 @@ pub async fn run_client(
                     Some(m) = rel_rx.recv() => Ok(m),
                 }
             } => {
-                let Media::Video(p) = m? else { continue };
+                let p = match m? {
+                    Media::Video(p) => p,
+                    Media::Audio(a) => {
+                        on_audio(a);
+                        continue;
+                    }
+                    _ => continue,
+                };
                 let monitor = p.monitor_id;
                 let mut closed = false;
                 streams.entry(monitor).or_default().reasm.push_with(p, |ev| match ev {

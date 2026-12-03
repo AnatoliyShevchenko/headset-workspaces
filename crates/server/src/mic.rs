@@ -31,7 +31,7 @@ pub struct VirtualMic {
     dropped: u64,
 }
 
-fn pactl(args: &[&str]) -> Result<String> {
+pub(crate) fn pactl(args: &[&str]) -> Result<String> {
     let out = Command::new("pactl")
         .args(args)
         .output()
@@ -48,21 +48,7 @@ fn pactl(args: &[&str]) -> Result<String> {
 
 impl VirtualMic {
     pub fn create() -> Result<Self> {
-        let dir = std::env::var_os("XDG_RUNTIME_DIR")
-            .map(PathBuf::from)
-            .context("XDG_RUNTIME_DIR is not set")?
-            .join("headset-workspaces");
-        std::fs::create_dir_all(&dir)?;
-        let fifo = dir.join(format!("mic-{}", std::process::id()));
-        let _ = std::fs::remove_file(&fifo);
-        rustix::fs::mknodat(
-            rustix::fs::CWD,
-            &fifo,
-            rustix::fs::FileType::Fifo,
-            rustix::fs::Mode::from_raw_mode(0o600),
-            0,
-        )
-        .with_context(|| format!("mkfifo {}", fifo.display()))?;
+        let fifo = make_fifo("mic")?;
 
         let previous_default = pactl(&["get-default-source"])
             .ok()
@@ -158,15 +144,36 @@ impl Drop for VirtualMic {
     }
 }
 
-/// Removes a headset microphone a killed server left behind.
+/// Removes the headset microphone and sound output a killed server left
+/// behind (their PipeWire names start with `headset_workspaces_`).
 pub fn remove_leftovers() {
     let Ok(list) = pactl(&["list", "short", "modules"]) else {
         return;
     };
-    for line in list.lines().filter(|l| l.contains(SOURCE_NAME)) {
+    for line in list.lines().filter(|l| l.contains("headset_workspaces_")) {
         if let Some(id) = line.split_whitespace().next() {
-            tracing::info!("removing a leftover headset mic (module {id})");
+            tracing::info!("removing a leftover headset mic / output (module {id})");
             let _ = pactl(&["unload-module", id]);
         }
     }
+}
+
+/// A FIFO in `$XDG_RUNTIME_DIR/headset-workspaces/` (replaced if present).
+pub(crate) fn make_fifo(name: &str) -> Result<PathBuf> {
+    let dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .context("XDG_RUNTIME_DIR is not set")?
+        .join("headset-workspaces");
+    std::fs::create_dir_all(&dir)?;
+    let fifo = dir.join(format!("{name}-{}", std::process::id()));
+    let _ = std::fs::remove_file(&fifo);
+    rustix::fs::mknodat(
+        rustix::fs::CWD,
+        &fifo,
+        rustix::fs::FileType::Fifo,
+        rustix::fs::Mode::from_raw_mode(0o600),
+        0,
+    )
+    .with_context(|| format!("mkfifo {}", fifo.display()))?;
+    Ok(fifo)
 }

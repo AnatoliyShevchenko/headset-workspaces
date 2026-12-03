@@ -79,6 +79,8 @@ pub enum Action {
     SetOpen(bool),
     /// Headset microphone on / off.
     SetMic(bool),
+    /// Desktop sound in the headset on / off.
+    SetSound(bool),
 }
 
 /// Distance steps and limits, metres.
@@ -115,6 +117,8 @@ pub struct Model<'a> {
     pub curve: f32,
     /// Microphone: wanted / actually capturing.
     pub mic: (bool, bool),
+    /// Desktop sound: wanted / actually playing.
+    pub sound: (bool, bool),
 }
 
 type Res<T> = Result<T, String>;
@@ -949,6 +953,9 @@ fn contents(ui: &mut egui::Ui, m: &Model, selected: &mut MonitorId, actions: &mu
 
                 ui.label("Звук");
                 ui.horizontal(|ui| {
+                    if ui.selectable_label(m.sound.0, "Звук с компа").clicked() {
+                        actions.push(Action::SetSound(!m.sound.0));
+                    }
                     let (wanted, live) = m.mic;
                     if ui.selectable_label(wanted, "Микрофон").clicked() {
                         actions.push(Action::SetMic(!wanted));

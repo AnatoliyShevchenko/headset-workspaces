@@ -71,6 +71,7 @@ fn main() -> Result<()> {
         &mut outgoing,
         None,
         |_| {},
+        |_| {},
         |monitor, f| {
             // One window: only VR-1 goes to the player.
             if monitor != MonitorId(0) {

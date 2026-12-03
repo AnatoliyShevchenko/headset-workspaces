@@ -9,12 +9,12 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 pub mod video;
 
 /// Bumped on every incompatible change; checked in the handshake.
-pub const PROTOCOL_VERSION: u32 = 6;
+pub const PROTOCOL_VERSION: u32 = 7;
 
 /// QUIC ALPN identifier.
 /// Carries the protocol version, so a mismatched peer fails the TLS
 /// handshake instead of misparsing messages (keep in sync, see test).
-pub const ALPN: &[u8] = b"headset-workspaces/6";
+pub const ALPN: &[u8] = b"headset-workspaces/7";
 
 /// Default server UDP port.
 pub const DEFAULT_PORT: u16 = 47800;
@@ -137,6 +137,12 @@ pub enum Control {
     Mic {
         on: bool,
     },
+    /// Client → server: desktop sound to the headset on / off. On: the
+    /// server creates a virtual output (the default sink) and streams what
+    /// is played to it as `Media::Audio`; off: removes it.
+    Audio {
+        on: bool,
+    },
     /// Client app lost or regained XR focus (TZ §7.5).
     ClientFocus {
         focused: bool,
@@ -184,10 +190,12 @@ pub enum Media {
 pub enum AudioCodec {
     /// Signed 16-bit little-endian PCM, 48 kHz, mono.
     Pcm16Mono48k,
+    /// Signed 16-bit little-endian PCM, 48 kHz, stereo interleaved.
+    Pcm16Stereo48k,
     Opus,
 }
 
-/// One chunk of audio (~10 ms).
+/// One chunk of audio (5–10 ms, fits a datagram).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AudioPacket {
     /// Consecutive per stream: gaps are losses.

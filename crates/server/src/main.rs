@@ -10,6 +10,7 @@ mod pairing;
 mod physical;
 mod pipeline;
 mod serve;
+mod sound;
 mod state;
 
 use anyhow::{Context, Result};

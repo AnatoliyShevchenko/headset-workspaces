@@ -52,6 +52,9 @@ pub struct Video {
     mic_tx: UnboundedSender<Vec<u8>>,
     /// The microphone is on (re-announced to the server on every session).
     mic_on: Arc<AtomicBool>,
+    /// Desktop sound wanted (re-announced likewise); where it goes.
+    sound_on: Arc<AtomicBool>,
+    jitter: Arc<Mutex<crate::speaker::Jitter>>,
     network: Option<JoinHandle<()>>,
     decoders: HashMap<MonitorId, Decoder>,
     /// Where the network thread sends each monitor's frames.
@@ -144,6 +147,8 @@ impl Video {
         let slow = Arc::new(AtomicBool::new(false));
         let (mic_tx, mic_rx) = unbounded_channel();
         let mic_on = Arc::new(AtomicBool::new(false));
+        let sound_on = Arc::new(AtomicBool::new(false));
+        let jitter: Arc<Mutex<crate::speaker::Jitter>> = Arc::default();
         let network = {
             let (stop, routes) = (stop.clone(), routes.clone());
             let (active, slow, link) = (active.clone(), slow.clone(), link.clone());
@@ -152,6 +157,8 @@ impl Video {
                 commands: commands.clone(),
                 mic: mic_rx,
                 mic_on: mic_on.clone(),
+                sound_on: sound_on.clone(),
+                jitter: jitter.clone(),
             };
             std::thread::Builder::new()
                 .name("network".into())
@@ -164,6 +171,8 @@ impl Video {
             link,
             mic_tx,
             mic_on,
+            sound_on,
+            jitter,
             network: Some(network),
             decoders: HashMap::new(),
             routes,
@@ -215,6 +224,17 @@ impl Video {
     pub fn set_mic(&self, on: bool) {
         self.mic_on.store(on, Ordering::SeqCst);
         let _ = self.commands.send(Control::Mic { on });
+    }
+
+    /// Asks the server for the desktop sound (or stops it).
+    pub fn set_sound(&self, on: bool) {
+        self.sound_on.store(on, Ordering::SeqCst);
+        let _ = self.commands.send(Control::Audio { on });
+    }
+
+    /// Where the desktop sound arrives (for the speaker).
+    pub fn jitter(&self) -> Arc<Mutex<crate::speaker::Jitter>> {
+        self.jitter.clone()
     }
 
     pub fn status(&self) -> Status {
@@ -346,6 +366,8 @@ struct Net {
     commands: UnboundedSender<Control>,
     mic: UnboundedReceiver<Vec<u8>>,
     mic_on: Arc<AtomicBool>,
+    sound_on: Arc<AtomicBool>,
+    jitter: Arc<Mutex<crate::speaker::Jitter>>,
 }
 
 fn network_loop(
@@ -369,6 +391,8 @@ fn network_loop(
         commands,
         mut mic,
         mic_on,
+        sound_on,
+        jitter,
     } = net;
     // With automatic routing: which address to try next — back to the first
     // after a session that ended normally, on to the next after a failure.
@@ -396,6 +420,10 @@ fn network_loop(
         if mic_on.load(Ordering::SeqCst) {
             let _ = commands.send(Control::Mic { on: true });
         }
+        if sound_on.load(Ordering::SeqCst) {
+            let _ = commands.send(Control::Audio { on: true });
+        }
+        jitter.lock().unwrap_or_else(|e| e.into_inner()).reset();
         let n = server.addresses.len().max(1);
         let index = target.route.unwrap_or(next) % n;
         let address = server.addresses[index].clone();
@@ -447,33 +475,42 @@ fn network_loop(
                 });
                 let _ = layout_tx.try_send(monitors.to_vec());
             };
-            let session = run_client(client, &mut outgoing, Some(&mut mic), on_layout, |id, f| {
-                if changed() {
-                    return Delivery::Closed;
-                }
-                // No decoder (yet) for this monitor: drop, resync on its IDR.
-                let Some(tx) = routes
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(&id)
-                    .cloned()
-                else {
-                    return Delivery::Busy;
-                };
-                // Reliable stream: frames come in bursts after a stall and
-                // none may be dropped — wait for the decoder instead (that
-                // also holds the stream back, so the server skips frames).
-                if economy_on {
-                    return match tx.send(f) {
-                        Ok(()) => Delivery::Accepted,
-                        Err(_) => Delivery::Busy,
+            let session = run_client(
+                client,
+                &mut outgoing,
+                Some(&mut mic),
+                |a| jitter.lock().unwrap_or_else(|e| e.into_inner()).push(&a),
+                on_layout,
+                |id, f| {
+                    if changed() {
+                        return Delivery::Closed;
+                    }
+                    // No decoder (yet) for this monitor: drop, resync on its IDR.
+                    let Some(tx) = routes
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&id)
+                        .cloned()
+                    else {
+                        return Delivery::Busy;
                     };
-                }
-                match tx.try_send(f) {
-                    Ok(()) => Delivery::Accepted,
-                    Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => Delivery::Busy,
-                }
-            });
+                    // Reliable stream: frames come in bursts after a stall and
+                    // none may be dropped — wait for the decoder instead (that
+                    // also holds the stream back, so the server skips frames).
+                    if economy_on {
+                        return match tx.send(f) {
+                            Ok(()) => Delivery::Accepted,
+                            Err(_) => Delivery::Busy,
+                        };
+                    }
+                    match tx.try_send(f) {
+                        Ok(()) => Delivery::Accepted,
+                        Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
+                            Delivery::Busy
+                        }
+                    }
+                },
+            );
             // Also while connecting or without frames (dropping the session
             // closes the connection).
             rt.block_on(async {
