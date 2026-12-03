@@ -3,7 +3,8 @@
 //!
 //! - grip + A / grip + B: next / previous monitor mode preset (grip guards
 //!   against accidental presses), confirmed by a short vibration;
-//! - thumbstick click: recenter the monitor in front of you (TZ §7.3).
+//! - thumbstick click: recenter the monitor in front of you (TZ §7.3);
+//! - grip + thumbstick click: toggle mixed reality (passthrough) / black void.
 
 use openxr as xr;
 
@@ -22,6 +23,7 @@ pub struct Input {
     pub next_mode: bool,
     pub prev_mode: bool,
     pub recenter: bool,
+    pub toggle_passthrough: bool,
 }
 
 type Res<T> = Result<T, String>;
@@ -94,10 +96,12 @@ impl Controls {
             |s: &xr::ActionState<bool>| s.is_active && s.changed_since_last_sync && s.current_state;
         let grip = state(&self.grip)?;
         let held = grip.is_active && grip.current_state;
+        let stick = pressed(&state(&self.stick)?);
         Ok(Input {
             next_mode: held && pressed(&state(&self.a)?),
             prev_mode: held && pressed(&state(&self.b)?),
-            recenter: pressed(&state(&self.stick)?),
+            recenter: !held && stick,
+            toggle_passthrough: held && stick,
         })
     }
 

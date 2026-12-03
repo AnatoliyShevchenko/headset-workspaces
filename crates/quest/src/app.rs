@@ -59,6 +59,8 @@ fn run(app: &AndroidApp) -> Res<()> {
     exts.fb_composition_layer_image_layout = true;
     // Super-sampling / sharpening of quad layers by the compositor.
     exts.fb_composition_layer_settings = true;
+    // Mixed reality: the room from the cameras behind the monitor.
+    exts.fb_passthrough = true;
     let instance = entry
         .create_instance(
             &xr::ApplicationInfo {
@@ -170,6 +172,28 @@ fn run(app: &AndroidApp) -> Res<()> {
             None
         }
     };
+
+    // Passthrough runs underneath the monitor; without it (no permission,
+    // old runtime) we just stay in the black void.
+    let passthrough = session
+        .create_passthrough(xr::PassthroughFlagsFB::IS_RUNNING_AT_CREATION)
+        .and_then(|pt| {
+            let layer = session.create_passthrough_layer(
+                &pt,
+                xr::PassthroughFlagsFB::IS_RUNNING_AT_CREATION,
+                xr::PassthroughLayerPurposeFB::RECONSTRUCTION,
+            )?;
+            Ok((pt, layer))
+        })
+        .inspect_err(|e| warn!("passthrough unavailable: {e:?}"))
+        .ok();
+    let mut mixed_reality = client_cfg.passthrough && passthrough.is_some();
+    if let Some((_, layer)) = &passthrough
+        && !mixed_reality
+    {
+        let _ = layer.pause();
+    }
+    info!("mixed reality {}", if mixed_reality { "on" } else { "off" });
 
     let controls = crate::controls::Controls::new(&instance, &session)?;
     let view_space = session
@@ -283,6 +307,21 @@ fn run(app: &AndroidApp) -> Res<()> {
             }
             monitor_pose = Some(pose);
         }
+        if input.toggle_passthrough
+            && let Some((_, layer)) = &passthrough
+        {
+            mixed_reality = !mixed_reality;
+            let r = if mixed_reality {
+                layer.resume()
+            } else {
+                layer.pause()
+            };
+            if let Err(e) = r {
+                warn!("passthrough toggle: {e:?}");
+            }
+            info!("mixed reality {}", if mixed_reality { "on" } else { "off" });
+            let _ = controls.buzz(&session);
+        }
         if (input.next_mode || input.prev_mode)
             && let (Some(v), Some(l)) = (video.as_ref(), layout.as_ref())
         {
@@ -314,17 +353,37 @@ fn run(app: &AndroidApp) -> Res<()> {
             );
             was_live = live;
         }
+        // Layers bottom-up: the room (mixed reality), then the monitor. In
+        // VR mode the room is left out: black void, no projection layer.
+        // (openxr 0.22 doesn't export the passthrough layer builder: raw struct.)
+        let room = passthrough
+            .as_ref()
+            .filter(|_| mixed_reality && state.should_render)
+            .map(|(_, layer)| xr::sys::CompositionLayerPassthroughFB {
+                ty: xr::sys::CompositionLayerPassthroughFB::TYPE,
+                next: ptr::null(),
+                flags: xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA,
+                space: xr::sys::Space::NULL,
+                layer_handle: layer.as_raw(),
+            });
+        let mut layers: Vec<&xr::CompositionLayerBase<'_, xr::OpenGlEs>> = Vec::new();
+        if let Some(room) = &room {
+            // SAFETY: every composition layer starts with the base header and
+            // CompositionLayerBase is repr(transparent) over it — the same
+            // cast the crate's own Deref impls do; `room` outlives `end()`.
+            layers
+                .push(unsafe { &*(room as *const xr::sys::CompositionLayerPassthroughFB).cast() });
+        }
         let Some(m) = monitor.as_ref().filter(|_| state.should_render && live) else {
             frame_stream
                 .end(
                     state.predicted_display_time,
                     xr::EnvironmentBlendMode::OPAQUE,
-                    &[],
+                    &layers,
                 )
                 .map_err(err("end frame"))?;
             continue;
         };
-        // Black void (TZ §7.3 step 1): no projection layer, just the monitor.
         let quad = xr::CompositionLayerQuad::new()
             .space(&space)
             .eye_visibility(xr::EyeVisibility::BOTH)
@@ -356,11 +415,12 @@ fn run(app: &AndroidApp) -> Res<()> {
         raw.next = &settings as *const _ as *const c_void; // → flip
         // SAFETY: same struct, plus a `next` chain that outlives `end()`.
         let quad = unsafe { xr::CompositionLayerQuad::from_raw(raw) };
+        layers.push(&quad);
         frame_stream
             .end(
                 state.predicted_display_time,
                 xr::EnvironmentBlendMode::OPAQUE,
-                &[&quad],
+                &layers,
             )
             .map_err(err("end frame"))?;
     }

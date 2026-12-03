@@ -8,6 +8,7 @@
 //! filter=ss-quality           # none | ss | ss-quality | sharp | sharp-quality | auto, comma-separated
 //! width=1.6                   # monitor width, metres
 //! distance=1.5                # distance from the user, metres
+//! passthrough=on              # on: mixed reality (the room around the monitor), off: black void
 //! ```
 
 use std::path::Path;
@@ -29,6 +30,8 @@ pub struct Config {
     /// Monitor quad width and distance, metres.
     pub width: f32,
     pub distance: f32,
+    /// Start in mixed reality (toggle in the headset with grip + stick).
+    pub passthrough: bool,
 }
 
 /// Smooths the pixel grid of a 1080p panel at ~1.5 m (user feedback, M2).
@@ -45,6 +48,7 @@ impl Config {
         let (mut address, mut token, mut filter) = (None, None, DEFAULT_FILTER.to_owned());
         // ≈ 27" monitor at arm's length.
         let (mut width, mut distance) = (1.6f32, 1.5f32);
+        let mut passthrough = true;
         for line in text
             .lines()
             .map(|l| l.split('#').next().unwrap_or("").trim())
@@ -56,6 +60,13 @@ impl Config {
                 Some(("filter", v)) => filter = v.to_owned(),
                 Some(("width", v)) => width = v.parse().context("width= metres")?,
                 Some(("distance", v)) => distance = v.parse().context("distance= metres")?,
+                Some(("passthrough", v)) => {
+                    passthrough = match v {
+                        "on" | "true" | "1" => true,
+                        "off" | "false" | "0" => false,
+                        _ => bail!("passthrough= on|off"),
+                    }
+                }
                 _ => warn!("config: ignoring line {line:?}"),
             }
         }
@@ -69,6 +80,7 @@ impl Config {
             filter: parse_filter(&filter)?,
             width,
             distance,
+            passthrough,
         })
     }
 }
