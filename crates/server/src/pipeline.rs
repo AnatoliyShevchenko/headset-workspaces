@@ -1,8 +1,8 @@
 //! One VR monitor's video pipeline on its own thread (TZ §8 threading):
 //! headless output + keep-alive → capture → encode → bounded channel.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use anyhow::{Context, Result};
@@ -32,52 +32,73 @@ pub struct EncodedFrame {
     pub key: bool,
 }
 
-/// What the pipeline reports once the monitor exists.
+/// What the pipeline reports each time the monitor (re)starts streaming:
+/// at start and after every mode change.
 #[derive(Debug, Clone)]
 pub struct Started {
     pub output: OutputName,
     pub width: u32,
     pub height: u32,
+    pub refresh_mhz: u32,
+    pub scale: f64,
     pub position: Position,
 }
+
+/// A requested mode change, applied between frames.
+type ModeRequest = Arc<Mutex<Option<(Mode, f64)>>>;
 
 pub struct Pipeline {
     stop: Arc<AtomicBool>,
     force_idr: Arc<AtomicBool>,
+    mode: ModeRequest,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Pipeline {
-    /// Creates the monitor and starts streaming frames into `tx`.
-    pub fn start(cfg: PipelineConfig, tx: mpsc::Sender<EncodedFrame>) -> Result<(Self, Started)> {
+    /// Creates the monitor and starts streaming frames into `tx`. Every
+    /// (re)start of the stream, the first included, is reported on `layouts`.
+    pub fn start(
+        cfg: PipelineConfig,
+        tx: mpsc::Sender<EncodedFrame>,
+        layouts: mpsc::UnboundedSender<Started>,
+    ) -> Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let force_idr = Arc::new(AtomicBool::new(false));
+        let mode: ModeRequest = Arc::default();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let thread = {
-            let (stop, force_idr) = (stop.clone(), force_idr.clone());
+            let ctl = Control {
+                stop: stop.clone(),
+                force_idr: force_idr.clone(),
+                mode: mode.clone(),
+            };
             std::thread::Builder::new()
                 .name("video-VR-1".into())
                 .spawn(move || {
-                    if let Err(e) = run(cfg, &stop, &force_idr, &tx, &ready_tx) {
+                    if let Err(e) = run(cfg, &ctl, &tx, &layouts, &ready_tx) {
                         tracing::error!("video pipeline: {e:#}");
                         let _ = ready_tx.send(Err(e));
                     }
                 })?
         };
-        let started = ready_rx.recv().context("pipeline thread exited")??;
-        Ok((
-            Self {
-                stop,
-                force_idr,
-                thread: Some(thread),
-            },
-            started,
-        ))
+        ready_rx.recv().context("pipeline thread exited")??;
+        Ok(Self {
+            stop,
+            force_idr,
+            mode,
+            thread: Some(thread),
+        })
     }
 
     /// Next encoded frame will be an IDR.
     pub fn request_idr(&self) {
         self.force_idr.store(true, Ordering::SeqCst);
+    }
+
+    /// Switches the monitor to `mode`/`scale` in place (it isn't recreated,
+    /// so windows and workspaces stay); a new `Started` follows.
+    pub fn request_mode(&self, mode: Mode, scale: f64) {
+        *self.mode.lock().unwrap_or_else(|e| e.into_inner()) = Some((mode, scale));
     }
 }
 
@@ -91,12 +112,19 @@ impl Drop for Pipeline {
     }
 }
 
+/// The pipeline thread's view of the controls.
+struct Control {
+    stop: Arc<AtomicBool>,
+    force_idr: Arc<AtomicBool>,
+    mode: ModeRequest,
+}
+
 fn run(
     cfg: PipelineConfig,
-    stop: &AtomicBool,
-    force_idr: &AtomicBool,
+    ctl: &Control,
     tx: &mpsc::Sender<EncodedFrame>,
-    ready: &std::sync::mpsc::Sender<Result<Started>>,
+    layouts: &mpsc::UnboundedSender<Started>,
+    ready: &std::sync::mpsc::Sender<Result<()>>,
 ) -> Result<()> {
     let mut backend = HyprlandBackend::connect()?;
     // Directly right of the rightmost output, so the cursor can cross over.
@@ -110,62 +138,142 @@ fn run(
     let position = Position { x, y: 0 };
     let output = backend.create_virtual_output(cfg.mode, position, cfg.scale)?;
     cleanup::track(&output);
-    let result = stream(&cfg, &output, position, stop, force_idr, tx, ready);
+    let result = stream(
+        &cfg,
+        &mut backend,
+        &output,
+        position,
+        ctl,
+        tx,
+        layouts,
+        ready,
+    );
     cleanup::remove(&output);
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stream(
     cfg: &PipelineConfig,
+    backend: &mut HyprlandBackend,
     output: &OutputName,
     position: Position,
-    stop: &AtomicBool,
-    force_idr: &AtomicBool,
+    ctl: &Control,
     tx: &mpsc::Sender<EncodedFrame>,
-    ready: &std::sync::mpsc::Sender<Result<Started>>,
+    layouts: &mpsc::UnboundedSender<Started>,
+    ready: &std::sync::mpsc::Sender<Result<()>>,
 ) -> Result<()> {
     let _keepalive = KeepAlive::start(&output.0)?;
-    let mut cap = Capturer::new(&output.0, BufferKind::DmaBuf)?;
-    let device = cap.device_path().context("no DMA-BUF device")?.to_owned();
-    let (width, height) = (cap.constraints().width, cap.constraints().height);
-    let mut enc = VaapiEncoder::new(
-        &device,
-        EncoderConfig {
+    let (mut mode, mut scale) = (cfg.mode, cfg.scale);
+    let mut ready = Some(ready);
+    loop {
+        let (mut cap, width, height) = open_capture(output, mode)?;
+        let device = cap.device_path().context("no DMA-BUF device")?.to_owned();
+        let mut enc = VaapiEncoder::new(
+            &device,
+            EncoderConfig {
+                width,
+                height,
+                fps: mode.refresh_mhz / 1000,
+                bitrate_kbps: cfg.peak_kbps,
+                rate_control: RateControl::Qvbr,
+                target_kbps: None,
+                quality: Some(cfg.quality),
+            },
+        )?;
+        tracing::info!(
+            "{} streaming {width}x{height} (scale {scale}) HEVC {:?} q{} peak {} kbps",
+            output.0,
+            enc.rate_control(),
+            cfg.quality,
+            cfg.peak_kbps
+        );
+        let _ = layouts.send(Started {
+            output: output.clone(),
             width,
             height,
-            fps: cfg.mode.refresh_mhz / 1000,
-            bitrate_kbps: cfg.peak_kbps,
-            rate_control: RateControl::Qvbr,
-            target_kbps: None,
-            quality: Some(cfg.quality),
-        },
-    )?;
-    tracing::info!(
-        "{} streaming {width}x{height} HEVC {:?} q{} peak {} kbps",
-        output.0,
-        enc.rate_control(),
-        cfg.quality,
-        cfg.peak_kbps
-    );
-    let _ = ready.send(Ok(Started {
-        output: output.clone(),
-        width,
-        height,
-        position,
-    }));
+            refresh_mhz: mode.refresh_mhz,
+            scale,
+            position,
+        });
+        if let Some(r) = ready.take() {
+            let _ = r.send(Ok(()));
+        }
 
+        let Some(next) = encode_until_mode_change(&mut cap, &mut enc, output, ctl, tx)? else {
+            return Ok(()); // stopped
+        };
+        // Free the capture buffers before the output changes size.
+        drop(enc);
+        drop(cap);
+        (mode, scale) = next;
+        tracing::info!(
+            "{} → {}x{}@{} scale {scale}",
+            output.0,
+            mode.width,
+            mode.height,
+            mode.refresh_mhz / 1000
+        );
+        backend.configure_output(output, mode, position, scale)?;
+    }
+}
+
+/// Opens a capture session once the output has the expected size (a mode
+/// change reaches the compositor's capture constraints asynchronously).
+fn open_capture(output: &OutputName, mode: Mode) -> Result<(Capturer, u32, u32)> {
+    for _ in 0..20 {
+        let cap = Capturer::new(&output.0, BufferKind::DmaBuf)?;
+        let (w, h) = (cap.constraints().width, cap.constraints().height);
+        // Buffers follow the output transform; a VR monitor isn't rotated.
+        if (w, h) == (mode.width, mode.height) {
+            return Ok((cap, w, h));
+        }
+        tracing::debug!(
+            "{} still {w}x{h}, waiting for {}x{}",
+            output.0,
+            mode.width,
+            mode.height
+        );
+        drop(cap);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let cap = Capturer::new(&output.0, BufferKind::DmaBuf)?;
+    let (w, h) = (cap.constraints().width, cap.constraints().height);
+    tracing::warn!(
+        "{} is {w}x{h}, not the requested {}x{}",
+        output.0,
+        mode.width,
+        mode.height
+    );
+    Ok((cap, w, h))
+}
+
+/// Streams frames until `stop` (→ `None`) or a mode change is requested.
+fn encode_until_mode_change(
+    cap: &mut Capturer,
+    enc: &mut VaapiEncoder,
+    output: &OutputName,
+    ctl: &Control,
+    tx: &mpsc::Sender<EncodedFrame>,
+) -> Result<Option<(Mode, f64)>> {
     let mut stats = StageStats::default();
-    while !stop.load(Ordering::SeqCst) {
+    loop {
+        if ctl.stop.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        if let Some(next) = ctl.mode.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            return Ok(Some(next));
+        }
         let t_wait = std::time::Instant::now();
         let f = match cap.finish() {
             Ok(f) => f,
-            Err(_) if stop.load(Ordering::SeqCst) => break,
+            Err(_) if ctl.stop.load(Ordering::SeqCst) => return Ok(None),
             Err(e) => return Err(e),
         };
         let waited = t_wait.elapsed();
         // Next frame goes into the other buffer while we encode this one.
         cap.begin();
-        let idr = force_idr.swap(false, Ordering::SeqCst);
+        let idr = ctl.force_idr.swap(false, Ordering::SeqCst);
         let t_enc = std::time::Instant::now();
         let packets = enc.encode(
             &cap.dmabuf().context("no dmabuf")?,
@@ -188,13 +296,12 @@ fn stream(
             // chain, so the next frame must be an IDR.
             Err(mpsc::error::TrySendError::Full(_)) => {
                 stats.queue_drops += 1;
-                force_idr.store(true, Ordering::SeqCst);
+                ctl.force_idr.store(true, Ordering::SeqCst);
             }
-            Err(mpsc::error::TrySendError::Closed(_)) => break,
+            Err(mpsc::error::TrySendError::Closed(_)) => return Ok(None),
         }
         stats.maybe_report(&output.0);
     }
-    Ok(())
 }
 
 /// Per-stage timing, logged every 5 s: where does a frame's time go?

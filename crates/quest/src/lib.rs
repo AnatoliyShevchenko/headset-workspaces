@@ -8,4 +8,6 @@ mod app;
 #[cfg(target_os = "android")]
 mod config;
 #[cfg(target_os = "android")]
+mod controls;
+#[cfg(target_os = "android")]
 mod video;

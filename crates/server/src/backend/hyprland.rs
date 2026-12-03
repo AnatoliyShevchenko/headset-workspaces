@@ -34,16 +34,19 @@ struct MonitorRule {
     mode: Mode,
     pos: Position,
     scale: f64,
+    /// wl_output transform (rotation); restoring a rotated screen needs it.
+    transform: u32,
 }
 
 impl MonitorRule {
     fn to_lua(&self, output: &str) -> String {
         format!(
-            "hl.monitor({{ output = {}, mode = {}, position = {}, scale = {} }})",
+            "hl.monitor({{ output = {}, mode = {}, position = {}, scale = {}, transform = {} }})",
             lua_str(output),
             lua_str(&mode_str(self.mode)),
             lua_str(&format!("{}x{}", self.pos.x, self.pos.y)),
             lua_str(&self.scale.to_string()),
+            self.transform,
         )
     }
 }
@@ -184,6 +187,7 @@ impl HyprMonitor {
                 y: self.y,
             },
             scale: self.scale,
+            transform: self.transform,
         }
     }
 }
@@ -287,7 +291,15 @@ impl CompositorBackend for HyprlandBackend {
         pos: Position,
         scale: f64,
     ) -> Result<()> {
-        self.eval(&MonitorRule { mode, pos, scale }.to_lua(&name.0))
+        self.eval(
+            &MonitorRule {
+                mode,
+                pos,
+                scale,
+                transform: 0,
+            }
+            .to_lua(&name.0),
+        )
     }
 
     fn workspaces(&self) -> Result<Vec<WorkspaceInfo>> {
@@ -379,10 +391,11 @@ mod tests {
             },
             pos: Position { x: -1920, y: 0 },
             scale: 1.0,
+            transform: 1,
         };
         assert_eq!(
             rule.to_lua("eDP-1"),
-            r#"hl.monitor({ output = "eDP-1", mode = "1920x1080@144.149", position = "-1920x0", scale = "1" })"#
+            r#"hl.monitor({ output = "eDP-1", mode = "1920x1080@144.149", position = "-1920x0", scale = "1", transform = 1 })"#
         );
         assert_eq!(
             workspace_move_lua(WorkspaceId(4), "HEADLESS-2"),

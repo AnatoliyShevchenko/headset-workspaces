@@ -16,7 +16,7 @@ headset-workspaces-transport.workspace = true
 anyhow.workspace = true
 # transport logs via `tracing`; the "log" feature forwards it to logcat
 tracing = { workspace = true, features = ["log"] }
-tokio = { version = "1", features = ["rt", "time"] }
+tokio = { version = "1", features = ["rt", "sync", "time"] }
 android-activity = { version = "0.6.1", features = ["native-activity"] }
 android_logger = "0.15.1"
 jni-sys = "0.3.1"

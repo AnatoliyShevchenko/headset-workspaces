@@ -9,12 +9,12 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 pub mod video;
 
 /// Bumped on every incompatible change; checked in the handshake.
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// QUIC ALPN identifier.
 /// Carries the protocol version, so a mismatched peer fails the TLS
 /// handshake instead of misparsing messages (keep in sync, see test).
-pub const ALPN: &[u8] = b"headset-workspaces/2";
+pub const ALPN: &[u8] = b"headset-workspaces/3";
 
 /// Default server UDP port.
 pub const DEFAULT_PORT: u16 = 47800;
@@ -50,6 +50,8 @@ pub struct MonitorInfo {
     pub height: u32,
     /// Refresh rate in millihertz (60 Hz = 60_000).
     pub refresh_mhz: u32,
+    /// Compositor scale ×1000 (1.333 → 1333).
+    pub scale_milli: u32,
     /// Position in the Hyprland layout, logical pixels.
     pub x: i32,
     pub y: i32,
@@ -118,6 +120,16 @@ pub enum Control {
     /// Client app lost or regained XR focus (TZ §7.5).
     ClientFocus {
         focused: bool,
+    },
+
+    /// Client → server: change a monitor's mode in place (the monitor and
+    /// its workspaces stay; the server answers with a new `Layout`).
+    SetMode {
+        monitor_id: MonitorId,
+        width: u32,
+        height: u32,
+        refresh_mhz: u32,
+        scale_milli: u32,
     },
 
     CursorShape {

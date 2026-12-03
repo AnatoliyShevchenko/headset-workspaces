@@ -2,16 +2,16 @@
 //! frames go straight to the system compositor; we never touch pixels.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
 use crate::config::Server;
 use headset_workspaces_protocol::video::Frame;
-use headset_workspaces_protocol::{Capabilities, Codec};
+use headset_workspaces_protocol::{Capabilities, Codec, Control, MonitorId, MonitorInfo};
 use headset_workspaces_transport::client::{ClientConfig, Delivery, resolve, run_client};
 use log::{error, info, warn};
 use ndk::media::media_codec::{
@@ -19,22 +19,69 @@ use ndk::media::media_codec::{
 };
 use ndk::media::media_format::MediaFormat;
 use ndk::native_window::NativeWindow;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
-/// The network side starts right away; the decoder is attached once the
-/// main thread has a Surface of the size the server announced (`Layout`).
-/// Stops its threads on drop.
+/// With the server's keep-alive the stream never pauses (60 fps even on a
+/// static screen), so a second without frames means the stream is gone.
+const STALE_AFTER: Duration = Duration::from_secs(1);
+
+/// The network side starts right away; a decoder is attached once the main
+/// thread has a Surface of the size the server announced (`Layout`), and
+/// replaced when that size changes. Stops its threads on drop.
 pub struct Video {
     stop: Arc<AtomicBool>,
-    threads: Vec<JoinHandle<()>>,
-    layout: Receiver<(u32, u32)>,
+    network: Option<JoinHandle<()>>,
+    decoder: Option<Decoder>,
+    /// Frame queue while no decoder owns it.
     frames: Option<Receiver<Frame>>,
+    layout: Receiver<MonitorInfo>,
+    commands: UnboundedSender<Control>,
+    /// When the decoder last put a frame on screen.
+    last_frame: Arc<LastFrame>,
+}
+
+/// Time of the last rendered frame, shared with the decoder thread.
+struct LastFrame {
+    epoch: Instant,
+    /// Milliseconds since `epoch`; 0 = nothing rendered yet.
+    ms: AtomicU64,
+}
+
+impl LastFrame {
+    fn mark(&self) {
+        self.ms.store(
+            self.epoch.elapsed().as_millis().max(1) as u64,
+            Ordering::Relaxed,
+        );
+    }
+
+    fn age(&self) -> Option<Duration> {
+        match self.ms.load(Ordering::Relaxed) {
+            0 => None,
+            ms => Some(
+                self.epoch
+                    .elapsed()
+                    .saturating_sub(Duration::from_millis(ms)),
+            ),
+        }
+    }
+}
+
+/// A decoder thread; joining it hands the frame queue back.
+struct Decoder {
+    stop: Arc<AtomicBool>,
+    thread: JoinHandle<Receiver<Frame>>,
 }
 
 impl Drop for Video {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
-        for t in self.threads.drain(..) {
-            let _ = t.join();
+        if let Some(d) = self.decoder.take() {
+            d.stop.store(true, Ordering::SeqCst);
+            let _ = d.thread.join();
+        }
+        if let Some(n) = self.network.take() {
+            let _ = n.join();
         }
     }
 }
@@ -46,39 +93,81 @@ impl Video {
         // yet), the client drops and resyncs on an IDR instead of building
         // latency (TZ §6).
         let (tx, frames) = sync_channel::<Frame>(4);
-        let (layout_tx, layout) = sync_channel::<(u32, u32)>(4);
+        let (layout_tx, layout) = sync_channel::<MonitorInfo>(4);
+        let (commands, outgoing) = unbounded_channel();
         let network = {
             let stop = stop.clone();
             std::thread::Builder::new()
                 .name("network".into())
-                .spawn(move || network_loop(cfg, tx, layout_tx, &stop))?
+                .spawn(move || network_loop(cfg, tx, layout_tx, outgoing, &stop))?
         };
         Ok(Self {
             stop,
-            threads: vec![network],
-            layout,
+            network: Some(network),
+            decoder: None,
             frames: Some(frames),
+            layout,
+            commands,
+            last_frame: Arc::new(LastFrame {
+                epoch: Instant::now(),
+                ms: AtomicU64::new(0),
+            }),
         })
     }
 
-    /// Size of VR-1 once the server has sent its layout (latest wins).
-    pub fn layout(&self) -> Option<(u32, u32)> {
+    /// Frames are arriving. False before the first frame and once none has
+    /// been shown for a second (server gone, network down): the Surface
+    /// would otherwise keep showing the last frame as if all were fine.
+    pub fn is_live(&self) -> bool {
+        self.last_frame.age().is_some_and(|age| age < STALE_AFTER)
+    }
+
+    /// VR-1 as the server last described it (latest wins).
+    pub fn layout(&self) -> Option<MonitorInfo> {
         self.layout.try_iter().last()
     }
 
-    /// Starts decoding into `window` (the swapchain's Surface). Once only:
-    /// a size change needs a new Surface and decoder (not handled yet).
+    /// Asks the server to switch VR-1's mode; a new `Layout` follows.
+    pub fn set_mode(&self, width: u32, height: u32, refresh_mhz: u32, scale_milli: u32) {
+        let _ = self.commands.send(Control::SetMode {
+            monitor_id: MonitorId(0),
+            width,
+            height,
+            refresh_mhz,
+            scale_milli,
+        });
+    }
+
+    /// (Re)starts decoding into `window` (the swapchain's Surface). A
+    /// previous decoder is stopped first and its frame queue reused.
     pub fn attach_decoder(&mut self, window: NativeWindow, width: u32, height: u32) -> Result<()> {
-        let rx = self.frames.take().context("decoder already attached")?;
-        let stop = self.stop.clone();
-        let decoder = std::thread::Builder::new()
-            .name("decoder".into())
-            .spawn(move || {
-                if let Err(e) = decode_loop(window, width, height, rx, &stop) {
-                    error!("decoder: {e:#}");
-                }
-            })?;
-        self.threads.push(decoder);
+        let rx = match self.decoder.take() {
+            Some(d) => {
+                d.stop.store(true, Ordering::SeqCst);
+                d.thread
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("decoder thread panicked"))?
+            }
+            None => self.frames.take().context("no frame queue")?,
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread = {
+            let (stop, global, last) = (stop.clone(), self.stop.clone(), self.last_frame.clone());
+            std::thread::Builder::new()
+                .name("decoder".into())
+                .spawn(move || {
+                    if let Err(e) = decode_loop(&window, width, height, &rx, &stop, &global, &last)
+                    {
+                        error!("decoder: {e:#}");
+                    }
+                    rx
+                })?
+        };
+        self.decoder = Some(Decoder { stop, thread });
+        // The new decoder needs a key frame to start from.
+        let _ = self.commands.send(Control::RecoveryRequest {
+            monitor_id: MonitorId(0),
+        });
         Ok(())
     }
 }
@@ -86,7 +175,8 @@ impl Video {
 fn network_loop(
     cfg: Server,
     tx: SyncSender<Frame>,
-    layout_tx: SyncSender<(u32, u32)>,
+    layout_tx: SyncSender<MonitorInfo>,
+    mut outgoing: UnboundedReceiver<Control>,
     stop: &AtomicBool,
 ) {
     let rt = match tokio::runtime::Builder::new_current_thread()
@@ -108,12 +198,12 @@ fn network_loop(
                     mic: false,
                 },
             };
-            let on_layout = |monitors: &[headset_workspaces_protocol::MonitorInfo]| {
+            let on_layout = |monitors: &[MonitorInfo]| {
                 if let Some(m) = monitors.first() {
-                    let _ = layout_tx.try_send((m.width, m.height));
+                    let _ = layout_tx.try_send(m.clone());
                 }
             };
-            rt.block_on(run_client(client, on_layout, |f| {
+            rt.block_on(run_client(client, &mut outgoing, on_layout, |f| {
                 if stop.load(Ordering::SeqCst) {
                     return Delivery::Closed;
                 }
@@ -135,11 +225,13 @@ fn network_loop(
 }
 
 fn decode_loop(
-    window: NativeWindow,
+    window: &NativeWindow,
     width: u32,
     height: u32,
-    rx: Receiver<Frame>,
+    rx: &Receiver<Frame>,
     stop: &AtomicBool,
+    global_stop: &AtomicBool,
+    last_frame: &LastFrame,
 ) -> Result<()> {
     let codec = MediaCodec::from_decoder_type("video/hevc").context("no HEVC decoder")?;
     let mut format = MediaFormat::new();
@@ -151,15 +243,18 @@ fn decode_loop(
     format.set_i32("vendor.qti-ext-dec-low-latency.enable", 1);
     format.set_i32("priority", 0); // realtime
     codec
-        .configure(&format, Some(&window), MediaCodecDirection::Decoder)
+        .configure(&format, Some(window), MediaCodecDirection::Decoder)
         .map_err(|e| anyhow::anyhow!("configure: {e:?}"))?;
     codec.start().map_err(|e| anyhow::anyhow!("start: {e:?}"))?;
     info!("HEVC decoder started {width}x{height}");
 
-    let (mut queued, mut rendered) = (0u64, 0u64);
+    let (mut queued, mut rendered, mut skipped) = (0u64, 0u64, 0u64);
     let mut last_log = std::time::Instant::now();
-    while !stop.load(Ordering::SeqCst) {
+    while !stop.load(Ordering::SeqCst) && !global_stop.load(Ordering::SeqCst) {
         match rx.recv_timeout(Duration::from_millis(50)) {
+            // A fresh decoder can't use P-frames: the IDR they reference may
+            // have gone to the previous decoder during a size change.
+            Ok(frame) if queued == 0 && !frame.key => skipped += 1,
             Ok(frame) => {
                 feed(&codec, &frame)?;
                 queued += 1;
@@ -175,6 +270,7 @@ fn decode_loop(
                         .release_output_buffer(buf, true)
                         .map_err(|e| anyhow::anyhow!("release output: {e:?}"))?;
                     rendered += 1;
+                    last_frame.mark();
                 }
                 Ok(DequeuedOutputBufferInfoResult::TryAgainLater) => break,
                 Ok(other) => info!("decoder: {other:?}"),
@@ -182,7 +278,7 @@ fn decode_loop(
             }
         }
         if last_log.elapsed() >= Duration::from_secs(5) {
-            info!("decoder: queued {queued}, rendered {rendered}");
+            info!("decoder: queued {queued}, rendered {rendered}, skipped before IDR {skipped}");
             last_log = std::time::Instant::now();
         }
     }

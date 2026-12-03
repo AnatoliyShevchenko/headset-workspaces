@@ -8,6 +8,15 @@ use log::{error, info, warn};
 use openxr as xr;
 use xr::sys::Handle as _;
 
+/// Monitor modes cycled with grip + A/B: (width, height, scale ×1000).
+/// 1440p at 4/3 lays out like 1080p, just with more pixels.
+const PRESETS: [(u32, u32, u32); 4] = [
+    (1920, 1080, 1000),
+    (2560, 1440, 1000),
+    (2560, 1440, 1250),
+    (2560, 1440, 1333),
+];
+
 /// Test-pattern surface size when no server is configured; with a server
 /// the size comes from its `Layout`.
 const TEST_WIDTH: u32 = 1920;
@@ -162,9 +171,18 @@ fn run(app: &AndroidApp) -> Res<()> {
         }
     };
 
+    let controls = crate::controls::Controls::new(&instance, &session)?;
+    let view_space = session
+        .create_reference_space(xr::ReferenceSpaceType::VIEW, xr::Posef::IDENTITY)
+        .map_err(err("create VIEW space"))?;
+    // Placed in front of the head on the first tracked frame, then on recenter.
+    let mut monitor_pose: Option<xr::Posef> = None;
+    let mut layout: Option<headset_workspaces_protocol::MonitorInfo> = None;
+
     // --- Main loop -------------------------------------------------------
     let mut events = xr::EventDataBuffer::new();
-    let (mut running, mut quit) = (false, false);
+    let (mut running, mut focused, mut quit) = (false, false, false);
+    let mut was_live = true;
     // The runtime samples Android Surfaces bottom-up (both CPU-drawn and
     // MediaCodec frames showed up flipped): flip at composition, no GPU work.
     let flip = xr::sys::CompositionLayerImageLayoutFB {
@@ -197,6 +215,7 @@ fn run(app: &AndroidApp) -> Res<()> {
             match ev {
                 xr::Event::SessionStateChanged(s) => {
                     info!("session state {:?}", s.state());
+                    focused = s.state() == xr::SessionState::FOCUSED;
                     match s.state() {
                         xr::SessionState::READY => {
                             session
@@ -216,14 +235,28 @@ fn run(app: &AndroidApp) -> Res<()> {
                 _ => {}
             }
         }
-        if monitor.is_none()
-            && let Some(v) = video.as_mut()
-            && let Some((w, h)) = v.layout()
+        // A new Layout (at start or after a mode change): new Surface and
+        // decoder if the size changed. The old decoder stops before the old
+        // swapchain goes away.
+        if let Some(v) = video.as_mut()
+            && let Some(l) = v.layout()
         {
-            let m = Monitor::create(app, &instance, &session, w, h)?;
-            v.attach_decoder(m.window.clone(), w, h)
-                .map_err(|e| format!("{e:#}"))?;
-            monitor = Some(m);
+            if monitor
+                .as_ref()
+                .is_none_or(|m| (m.width, m.height) != (l.width, l.height))
+            {
+                let m = Monitor::create(app, &instance, &session, l.width, l.height)?;
+                v.attach_decoder(m.window.clone(), l.width, l.height)
+                    .map_err(|e| format!("{e:#}"))?;
+                monitor = Some(m);
+            }
+            info!(
+                "VR-1 is {}x{} scale {}",
+                l.width,
+                l.height,
+                l.scale_milli as f32 / 1000.0
+            );
+            layout = Some(l);
         }
         if !running || quit {
             continue;
@@ -231,7 +264,57 @@ fn run(app: &AndroidApp) -> Res<()> {
 
         let state = frame_waiter.wait().map_err(err("wait frame"))?;
         frame_stream.begin().map_err(err("begin frame"))?;
-        let Some(m) = monitor.as_ref().filter(|_| state.should_render) else {
+
+        let input = if focused {
+            controls.poll(&session)?
+        } else {
+            Default::default()
+        };
+        if (input.recenter || monitor_pose.is_none())
+            && let Some(pose) = crate::controls::in_front_of_head(
+                &view_space,
+                &space,
+                state.predicted_display_time,
+                quad_dist,
+            )
+        {
+            if input.recenter {
+                info!("recenter");
+            }
+            monitor_pose = Some(pose);
+        }
+        if (input.next_mode || input.prev_mode)
+            && let (Some(v), Some(l)) = (video.as_ref(), layout.as_ref())
+        {
+            let n = PRESETS.len();
+            let current = PRESETS.iter().position(|&(w, h, s)| {
+                (w, h) == (l.width, l.height) && s.abs_diff(l.scale_milli) <= 5
+            });
+            let next = match (current, input.next_mode) {
+                (Some(i), true) => (i + 1) % n,
+                (Some(i), false) => (i + n - 1) % n,
+                (None, _) => 0,
+            };
+            let (w, h, s) = PRESETS[next];
+            info!("mode preset {next}: {w}x{h} scale {}", s as f32 / 1000.0);
+            v.set_mode(w, h, l.refresh_mhz, s);
+            let _ = controls.buzz(&session);
+        }
+        // No frames for a while: hide the monitor instead of showing a
+        // frozen last frame (test-pattern mode has no video and is static).
+        let live = video.as_ref().is_none_or(|v| v.is_live());
+        if live != was_live {
+            info!(
+                "stream {}",
+                if live {
+                    "live"
+                } else {
+                    "stalled: monitor hidden"
+                }
+            );
+            was_live = live;
+        }
+        let Some(m) = monitor.as_ref().filter(|_| state.should_render && live) else {
             frame_stream
                 .end(
                     state.predicted_display_time,
@@ -257,14 +340,14 @@ fn run(app: &AndroidApp) -> Res<()> {
                         },
                     }),
             )
-            .pose(xr::Posef {
+            .pose(monitor_pose.unwrap_or(xr::Posef {
                 orientation: xr::Quaternionf::IDENTITY,
                 position: xr::Vector3f {
                     x: 0.0,
                     y: 0.0,
                     z: -quad_dist,
                 },
-            })
+            }))
             .size(xr::Extent2Df {
                 width: quad_w,
                 height: quad_w * m.height as f32 / m.width as f32,
@@ -284,8 +367,6 @@ fn run(app: &AndroidApp) -> Res<()> {
     Ok(())
 }
 
-/// `xrCreateSwapchainAndroidSurfaceKHR`: the runtime composites whatever is
-/// queued to the returned `android.view.Surface` (no GL rendering by us).
 /// One VR monitor: a Surface-backed swapchain and its window.
 struct Monitor {
     swapchain: xr::Swapchain<xr::OpenGlEs>,
@@ -316,6 +397,8 @@ impl Monitor {
     }
 }
 
+/// `xrCreateSwapchainAndroidSurfaceKHR`: the runtime composites whatever is
+/// queued to the returned `android.view.Surface` (no GL rendering by us).
 fn create_surface_swapchain(
     instance: &xr::Instance,
     session: &xr::Session<xr::OpenGlEs>,

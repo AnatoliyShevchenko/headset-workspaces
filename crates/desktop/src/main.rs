@@ -59,8 +59,11 @@ fn main() -> Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
+    // The debug client never sends commands of its own.
+    let (_commands, mut outgoing) = tokio::sync::mpsc::unbounded_channel();
     let result = rt.block_on(run_client(
         cfg,
+        &mut outgoing,
         |_| {},
         |f| match out_tx.try_send(f.data) {
             Ok(()) => Delivery::Accepted,

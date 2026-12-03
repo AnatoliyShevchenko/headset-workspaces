@@ -51,10 +51,12 @@ pub fn resolve(target: &str) -> Result<SocketAddr> {
 }
 
 /// Runs one session until the server or the sink ends it.
+/// `outgoing` carries client-initiated control messages (e.g. `SetMode`);
 /// `on_layout` gets the server's monitor list (sizes decide the decoder
 /// and surface setup); `sink` gets every complete, decodable frame.
 pub async fn run_client(
     cfg: ClientConfig,
+    outgoing: &mut tokio::sync::mpsc::UnboundedReceiver<Control>,
     mut on_layout: impl FnMut(&[MonitorInfo]),
     mut sink: impl FnMut(Frame) -> Delivery,
 ) -> Result<()> {
@@ -142,6 +144,7 @@ pub async fn run_client(
                 Some(other) => tracing::debug!("ignoring {other:?}"),
                 None => return Ok(()),
             },
+            Some(msg) = outgoing.recv() => ctl_tx.send(&msg).await?,
             _ = ping.tick() => {
                 seq += 1;
                 ctl_tx.send(&Control::Ping { seq, client_time: now_us() }).await?;
