@@ -21,13 +21,16 @@ fn main() -> Result<()> {
         .with_writer(std::io::stderr)
         .init();
 
-    const USAGE: &str = "usage: headset-workspaces-desktop HOST[:PORT] [--token TOKEN] | mpv --profile=low-latency --untimed --demuxer-lavf-format=hevc -\n\
-        (token: `headset-workspaces-server token` on the server, or env HW_TOKEN)";
+    const USAGE: &str = "usage: headset-workspaces-desktop HOST[:PORT] [--token TOKEN] [--sound] | mpv --profile=low-latency --untimed --demuxer-lavf-format=hevc -\n\
+        (token: `headset-workspaces-server token` on the server, or env HW_TOKEN;\n\
+        --sound: ask for the desktop sound, which is then discarded — for testing)";
     let mut args = std::env::args().skip(1);
     let (mut target, mut token) = (None, std::env::var("HW_TOKEN").ok());
+    let mut sound = false;
     while let Some(a) = args.next() {
         match a.as_str() {
             "--token" => token = Some(args.next().context(USAGE)?),
+            "--sound" => sound = true,
             _ if target.is_none() => target = Some(a),
             _ => bail!("{USAGE}"),
         }
@@ -65,7 +68,10 @@ fn main() -> Result<()> {
         .enable_all()
         .build()?;
     // The debug client never sends commands of its own.
-    let (_commands, mut outgoing) = tokio::sync::mpsc::unbounded_channel();
+    let (commands, mut outgoing) = tokio::sync::mpsc::unbounded_channel();
+    if sound {
+        let _ = commands.send(headset_workspaces_protocol::Control::Audio { on: true });
+    }
     let result = rt.block_on(run_client(
         cfg,
         &mut outgoing,

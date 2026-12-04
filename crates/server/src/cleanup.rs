@@ -15,6 +15,24 @@ use crate::backend::{CompositorBackend, OutputName, hyprland::HyprlandBackend};
 
 static CREATED: Mutex<Vec<OutputName>> = Mutex::new(Vec::new());
 static DISABLED: Mutex<Vec<OutputName>> = Mutex::new(Vec::new());
+/// Audio defaults we took over: ("sink" | "source", our node, previous).
+static AUDIO_DEFAULTS: Mutex<Vec<(&'static str, &'static str, String)>> = Mutex::new(Vec::new());
+
+/// We made `ours` the default PipeWire sink / source; `previous` was.
+pub fn track_audio_default(kind: &'static str, ours: &'static str, previous: String) {
+    AUDIO_DEFAULTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((kind, ours, previous));
+}
+
+/// Our node is gone and the default is restored (by its owner).
+pub fn untrack_audio_default(ours: &str) {
+    AUDIO_DEFAULTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|(_, o, _)| *o != ours);
+}
 
 pub fn track_disabled(name: &OutputName) {
     DISABLED
@@ -149,6 +167,18 @@ pub fn remove(name: &OutputName) {
 /// first, so the desktop never ends up with no monitor, then headless
 /// outputs removed.
 pub fn remove_all() {
+    // Sound and microphone back to what they were, our nodes gone.
+    let defaults = std::mem::take(&mut *AUDIO_DEFAULTS.lock().unwrap_or_else(|e| e.into_inner()));
+    for (kind, ours, previous) in defaults {
+        let current = crate::mic::pactl(&[&format!("get-default-{kind}")]);
+        if current.is_ok_and(|c| c == ours) {
+            match crate::mic::pactl(&[&format!("set-default-{kind}"), &previous]) {
+                Ok(_) => tracing::info!("default {kind} back to {previous}"),
+                Err(e) => tracing::warn!("restoring default {kind}: {e:#}"),
+            }
+        }
+    }
+    crate::mic::remove_leftovers();
     let off = std::mem::take(&mut *DISABLED.lock().unwrap_or_else(|e| e.into_inner()));
     if !off.is_empty() {
         // The saved rules died with their owner; re-applying the user's

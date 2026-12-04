@@ -85,6 +85,9 @@ impl VirtualMic {
         if let Err(e) = pactl(&["set-default-source", SOURCE_NAME]) {
             tracing::warn!("making the headset mic the default: {e:#}");
         }
+        if let Some(prev) = &previous_default {
+            crate::cleanup::track_audio_default("source", SOURCE_NAME, prev.clone());
+        }
         tracing::info!("headset microphone on ({SOURCE_NAME}, module {module})");
         Ok(Self {
             module,
@@ -129,6 +132,7 @@ impl VirtualMic {
 
 impl Drop for VirtualMic {
     fn drop(&mut self) {
+        crate::cleanup::untrack_audio_default(SOURCE_NAME);
         // Default back first, while ours still exists to compare with.
         if let Some(prev) = &self.previous_default
             && pactl(&["get-default-source"]).is_ok_and(|d| d == SOURCE_NAME)

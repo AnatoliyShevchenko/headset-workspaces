@@ -62,6 +62,9 @@ impl VirtualOutput {
         if let Err(e) = pactl(&["set-default-sink", SINK_NAME]) {
             tracing::warn!("making the headset the default output: {e:#}");
         }
+        if let Some(prev) = &previous_default {
+            crate::cleanup::track_audio_default("sink", SINK_NAME, prev.clone());
+        }
         let stop = Arc::new(AtomicBool::new(false));
         let reader = {
             let stop = stop.clone();
@@ -104,6 +107,7 @@ fn read_loop(mut pipe: std::fs::File, media: &MediaChannel, stop: &AtomicBool) {
 
 impl Drop for VirtualOutput {
     fn drop(&mut self) {
+        crate::cleanup::untrack_audio_default(SINK_NAME);
         if let Some(prev) = &self.previous_default
             && pactl(&["get-default-sink"]).is_ok_and(|d| d == SINK_NAME)
             && let Err(e) = pactl(&["set-default-sink", prev])
