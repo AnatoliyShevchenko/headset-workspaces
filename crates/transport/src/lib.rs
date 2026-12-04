@@ -224,6 +224,7 @@ impl Session {
             },
             ControlReceiver {
                 recv: self.control.recv,
+                buf: Vec::new(),
             },
         )
     }
@@ -264,24 +265,36 @@ impl ControlSender {
 
 pub struct ControlReceiver {
     recv: quinn::RecvStream,
+    /// Bytes read but not yet a whole message: kept across calls, so a
+    /// `recv` dropped half way (a `select!` branch losing) loses nothing.
+    buf: Vec<u8>,
 }
 
 impl ControlReceiver {
     /// `Ok(None)` when the peer closed the stream cleanly.
+    ///
+    /// Cancel-safe: only `RecvStream::read` is awaited (cancel-safe itself),
+    /// and whatever it returned is in `buf` before the next await.
     pub async fn recv(&mut self) -> Result<Option<Control>> {
-        let mut len = [0u8; 4];
-        match self.recv.read_exact(&mut len).await {
-            Ok(()) => {}
-            Err(quinn::ReadExactError::FinishedEarly(0)) => return Ok(None),
-            Err(e) => return Err(e.into()),
+        loop {
+            if self.buf.len() >= 4 {
+                let len = u32::from_le_bytes(self.buf[..4].try_into().expect("4 bytes")) as usize;
+                if len > MAX_CONTROL_LEN {
+                    bail!("control message too large: {len} bytes");
+                }
+                if self.buf.len() >= 4 + len {
+                    let msg = decode(&self.buf[4..4 + len])?;
+                    self.buf.drain(..4 + len);
+                    return Ok(Some(msg));
+                }
+            }
+            let mut chunk = [0u8; 16 * 1024];
+            match self.recv.read(&mut chunk).await? {
+                Some(n) => self.buf.extend_from_slice(&chunk[..n]),
+                None if self.buf.is_empty() => return Ok(None),
+                None => bail!("control stream ended inside a message"),
+            }
         }
-        let len = u32::from_le_bytes(len) as usize;
-        if len > MAX_CONTROL_LEN {
-            bail!("control message too large: {len} bytes");
-        }
-        let mut body = vec![0u8; len];
-        self.recv.read_exact(&mut body).await?;
-        Ok(Some(decode(&body)?))
     }
 }
 
@@ -605,5 +618,52 @@ mod tests {
             "{err:#}"
         );
         assert_eq!(other.mismatch(), Some(fp));
+    }
+
+    /// A message arriving in pieces while `recv` keeps getting cancelled
+    /// (as in a `select!` with a busy timer) must still come out whole.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn control_recv_is_cancel_safe() {
+        let server = Server::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            &Identity::generate().unwrap(),
+        )
+        .unwrap();
+        let addr = server.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let s = server.accept().await.unwrap();
+            let (_media, mut tx, mut rx) = s.split();
+            let _hello = rx.recv().await.unwrap().unwrap();
+            // one message, its bytes trickling in
+            let body = encode(&Control::Reject {
+                reason: "x".repeat(5000),
+            })
+            .unwrap();
+            let mut bytes = (body.len() as u32).to_le_bytes().to_vec();
+            bytes.extend_from_slice(&body);
+            for piece in bytes.chunks(700) {
+                tx.send.write_all(piece).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            while let Ok(Some(_)) = rx.recv().await {}
+        });
+
+        let c = connect(addr, &Pin::default()).await.unwrap();
+        let (_media, mut tx, mut rx) = c.split();
+        tx.send(&Control::Ping {
+            seq: 1,
+            client_time: 0,
+        })
+        .await
+        .unwrap();
+        let msg = loop {
+            tokio::select! {
+                m = rx.recv() => break m.unwrap().unwrap(),
+                () = tokio::time::sleep(Duration::from_millis(2)) => {}
+            }
+        };
+        assert!(matches!(msg, Control::Reject { reason } if reason.len() == 5000));
+        tx.close("done");
+        srv.await.unwrap();
     }
 }

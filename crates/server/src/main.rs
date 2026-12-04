@@ -9,6 +9,7 @@ mod mic;
 mod pairing;
 mod physical;
 mod pipeline;
+mod rate;
 mod serve;
 mod sound;
 mod state;

@@ -742,6 +742,9 @@ fn status_line(ui: &mut egui::Ui, m: &Model) {
         if s.rtt_ms.is_finite() {
             line += &format!(" · {:.0} мс", s.rtt_ms);
         }
+        if s.limit_kbps > 0 {
+            line += &format!(" · лимит {:.1}", s.limit_kbps as f32 / 1000.0);
+        }
         if st.economy {
             line += " · эконом";
         }
@@ -1056,7 +1059,7 @@ fn route_label(server: Option<&Server>, i: Option<usize>) -> String {
 fn fingerprint(m: &Model, selected: MonitorId) -> String {
     let s = m.status;
     format!(
-        "{:?}|{}{:?}{}{:?}|{:.0}/{:.1}/{:.0}|{:?}|{:?}|{selected:?}",
+        "{:?}|{}{:?}{}{:?}|{:.0}/{:.1}/{:.0}/{}|{:?}|{:?}|{selected:?}",
         m.target,
         s.connected,
         s.address,
@@ -1065,6 +1068,7 @@ fn fingerprint(m: &Model, selected: MonitorId) -> String {
         s.stats.fps,
         s.stats.mbps,
         s.stats.rtt_ms,
+        s.stats.limit_kbps,
         m.monitors
             .iter()
             .map(|i| (i.id, i.width, i.height, i.scale_milli))

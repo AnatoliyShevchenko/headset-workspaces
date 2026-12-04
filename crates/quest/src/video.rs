@@ -31,6 +31,9 @@ const STALE_AFTER: Duration = Duration::from_secs(1);
 /// keep showing the last frame longer.
 const STALE_AFTER_SLOW: Duration = Duration::from_secs(5);
 
+/// "Auto" economy gives the plain stream this long to deliver a frame.
+const STARVED_AFTER: Duration = Duration::from_secs(6);
+
 /// VR monitors this client can show (the server may allow fewer).
 pub const MAX_MONITORS: u8 = 3;
 
@@ -438,6 +441,9 @@ fn network_loop(
     // With automatic routing: which address to try next — back to the first
     // after a session that ended normally, on to the next after a failure.
     let mut next = 0usize;
+    // "Auto" economy found the plain stream unusable on this route (no
+    // frame got through): (target generation, address index).
+    let mut forced_economy: Option<(u64, usize)> = None;
     while !stop.load(Ordering::SeqCst) {
         let (target, generation) = {
             let st = link.lock();
@@ -483,9 +489,12 @@ fn network_loop(
             s.connected = false;
         });
         let mut pin_used = headset_workspaces_transport::Pin::default();
+        let starved = std::cell::RefCell::new(false);
         let result = (|| -> Result<()> {
             let ip = resolve(&address)?;
-            let economy_on = economy.applies_to(ip.ip());
+            let forced = forced_economy == Some((generation, index));
+            let economy_on =
+                economy.applies_to(ip.ip()) || (economy.mode == EconomyMode::Auto && forced);
             slow.store(economy_on, Ordering::Relaxed);
             link.set_status(|s| s.economy = economy_on);
             if economy_on {
@@ -584,11 +593,25 @@ fn network_loop(
             );
             // Also while connecting or without frames (dropping the session
             // closes the connection).
+            // Auto economy: if the plain stream delivers nothing for a few
+            // seconds (keyframes never get through a lossy, relayed or
+            // congested path), reconnect with the economy stream.
+            let auto_plain = economy.mode == EconomyMode::Auto && !economy_on;
+            let started = Instant::now();
             rt.block_on(async {
                 tokio::select! {
                     r = session => r,
                     () = async {
                         while !changed() {
+                            if auto_plain
+                                && started.elapsed() >= STARVED_AFTER
+                                && link.lock().status.connected
+                                && link.stats.lock().unwrap_or_else(|e| e.into_inner()).fps == 0.0
+                            {
+                                warn!("{address}: no frames get through, switching to the economy stream");
+                                *starved.borrow_mut() = true;
+                                break;
+                            }
                             tokio::time::sleep(Duration::from_millis(100)).await;
                         }
                     } => Ok(()),
@@ -596,6 +619,13 @@ fn network_loop(
             })
         })();
         let retargeted = link.lock().generation != generation;
+        if std::mem::take(&mut *starved.borrow_mut()) {
+            forced_economy = Some((generation, index));
+            continue; // right away, same route
+        }
+        // Forced only for this session: the next one tries plain first
+        // again (the link may have recovered, e.g. back on the home LAN).
+        forced_economy = None;
         match result {
             Ok(()) => {
                 info!("session with {address} ended");

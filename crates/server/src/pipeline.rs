@@ -1,7 +1,7 @@
 //! One VR monitor's video pipeline on its own thread (TZ §8 threading):
 //! headless output + keep-alive → capture → encode → bounded channel.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
@@ -59,6 +59,8 @@ pub struct Pipeline {
     stop: Arc<AtomicBool>,
     force_idr: Arc<AtomicBool>,
     reconfigure: Reconfigure,
+    /// Encoder bitrate ceiling, kbit/s (adapted to the link).
+    peak_kbps: Arc<AtomicU32>,
     thread: Option<JoinHandle<()>>,
     output: OutputName,
 }
@@ -74,12 +76,14 @@ impl Pipeline {
         let stop = Arc::new(AtomicBool::new(false));
         let force_idr = Arc::new(AtomicBool::new(false));
         let reconfigure: Reconfigure = Arc::default();
+        let peak_kbps = Arc::new(AtomicU32::new(cfg.peak_kbps));
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let thread = {
             let ctl = Control {
                 stop: stop.clone(),
                 force_idr: force_idr.clone(),
                 reconfigure: reconfigure.clone(),
+                peak_kbps: peak_kbps.clone(),
             };
             std::thread::Builder::new()
                 .name(format!("video-VR-{}", cfg.id.0 + 1))
@@ -97,6 +101,7 @@ impl Pipeline {
             stop,
             force_idr,
             reconfigure,
+            peak_kbps,
             thread: Some(thread),
             output,
         })
@@ -105,6 +110,12 @@ impl Pipeline {
     /// The compositor's name of this monitor (`HEADLESS-N`).
     pub fn output(&self) -> &OutputName {
         &self.output
+    }
+
+    /// New bitrate ceiling: the encoder restarts with it (a key frame),
+    /// capture and monitor stay.
+    pub fn set_peak_kbps(&self, kbps: u32) {
+        self.peak_kbps.store(kbps, Ordering::SeqCst);
     }
 
     /// Next encoded frame will be an IDR.
@@ -134,6 +145,7 @@ struct Control {
     stop: Arc<AtomicBool>,
     force_idr: Arc<AtomicBool>,
     reconfigure: Reconfigure,
+    peak_kbps: Arc<AtomicU32>,
 }
 
 fn run(
@@ -168,18 +180,22 @@ fn stream(
     loop {
         let (mut cap, width, height) = open_capture(output, mode)?;
         let device = cap.device_path().context("no DMA-BUF device")?.to_owned();
-        let mut enc = VaapiEncoder::new(
-            &device,
-            EncoderConfig {
-                width,
-                height,
-                fps: mode.refresh_mhz / 1000,
-                bitrate_kbps: cfg.peak_kbps,
-                rate_control: RateControl::Qvbr,
-                target_kbps: None,
-                quality: Some(cfg.quality),
-            },
-        )?;
+        let encoder = |kbps: u32| {
+            VaapiEncoder::new(
+                &device,
+                EncoderConfig {
+                    width,
+                    height,
+                    fps: mode.refresh_mhz / 1000,
+                    bitrate_kbps: kbps,
+                    rate_control: RateControl::Qvbr,
+                    target_kbps: None,
+                    quality: Some(cfg.quality),
+                },
+            )
+        };
+        let mut peak = ctl.peak_kbps.load(Ordering::SeqCst);
+        let mut enc = encoder(peak)?;
         tracing::info!(
             "{} streaming {width}x{height} (scale {scale}) at {},{} HEVC {:?} q{} peak {} kbps",
             output.0,
@@ -187,7 +203,7 @@ fn stream(
             position.y,
             enc.rate_control(),
             cfg.quality,
-            cfg.peak_kbps
+            peak
         );
         let _ = layouts.send(Started {
             id: cfg.id,
@@ -202,7 +218,20 @@ fn stream(
             let _ = r.send(Ok(output.clone()));
         }
 
-        let next = match encode_until_reconfigure(cfg.id, &mut cap, &mut enc, output, ctl, tx)? {
+        let next = loop {
+            match encode_until_reconfigure(cfg.id, &mut cap, &mut enc, output, ctl, tx, peak)? {
+                // Only the bitrate: a new encoder, same capture.
+                Next::Rate(kbps) => {
+                    drop(enc);
+                    peak = kbps;
+                    enc = encoder(peak)?;
+                    tracing::info!("{}: bitrate ceiling {peak} kbps", output.0);
+                }
+                other => break other,
+            }
+        };
+        let next = match next {
+            Next::Rate(_) => unreachable!("handled above"),
             Next::Stop => return Ok(()),
             Next::Reconfigure(m, s, p) => (m, s, p),
             // Hyprland sometimes changes the buffer constraints once more
@@ -279,6 +308,8 @@ fn open_capture(output: &OutputName, mode: Mode) -> Result<(Capturer, u32, u32)>
 enum Next {
     Stop,
     Reconfigure(Mode, f64, Position),
+    /// A new bitrate ceiling, kbit/s.
+    Rate(u32),
     /// The capture session failed (e.g. buffer constraints changed) after
     /// this many frames.
     Reopen {
@@ -296,6 +327,7 @@ fn encode_until_reconfigure(
     output: &OutputName,
     ctl: &Control,
     tx: &mpsc::Sender<EncodedFrame>,
+    peak: u32,
 ) -> Result<Next> {
     let mut stats = StageStats::default();
     let mut frames = 0u64;
@@ -310,6 +342,10 @@ fn encode_until_reconfigure(
             .take()
         {
             return Ok(Next::Reconfigure(m, s, p));
+        }
+        let want = ctl.peak_kbps.load(Ordering::SeqCst);
+        if want != peak {
+            return Ok(Next::Rate(want));
         }
         let t_wait = std::time::Instant::now();
         let f = match cap.finish() {

@@ -262,6 +262,13 @@ async fn stream(
     let mut keyboard: Option<crate::vkbd::VirtualKeyboard> = None;
     // The controller ray as a mouse (created on first use).
     let mut pointer: Option<crate::vptr::VirtualPointer> = None;
+    // Bitrate adapted to the link from the client's reports.
+    let mut rate = crate::rate::RateController::new(monitors.defaults.peak_kbps);
+    ctl_tx
+        .send(&Control::RateLimit {
+            kbps: rate.current(),
+        })
+        .await?;
     let (mut rx, mut writer) = match frames {
         Frames::Datagrams(rx) => (Some(rx), None),
         Frames::Reliable(w) => (None, Some(w)),
@@ -387,11 +394,32 @@ async fn stream(
                 Some(other) => tracing::debug!("ignoring {other:?}"),
                 None => return Ok(()),
             },
-            m = media.recv() => {
-                if let (Media::Mic(p), Some(mic)) = (m?, mic.as_mut()) {
-                    mic.push(&p);
+            m = media.recv() => match m? {
+                Media::Mic(p) => {
+                    if let Some(mic) = mic.as_mut() {
+                        mic.push(&p);
+                    }
                 }
-            }
+                Media::Stats(s) => {
+                    tracing::debug!(
+                        "link: {} frames, loss {:.1} %, queue {} ms, rtt {} ms",
+                        s.frames,
+                        s.loss_ppm as f32 / 10_000.0,
+                        s.queue_delay_us / 1000,
+                        s.rtt_us / 1000
+                    );
+                    if let Some(kbps) = rate.on_stats(&s, std::time::Instant::now()) {
+                        tracing::info!(
+                            "bitrate ceiling {kbps} kbps (loss {:.1} %, queue {} ms)",
+                            s.loss_ppm as f32 / 10_000.0,
+                            s.queue_delay_us / 1000
+                        );
+                        monitors.set_peak_kbps(kbps);
+                        ctl_tx.send(&Control::RateLimit { kbps }).await?;
+                    }
+                }
+                _ => {}
+            },
             r = media.closed() => return r,
         }
     }
@@ -471,6 +499,14 @@ impl Monitors {
     }
 
     /// The compositor output of a VR monitor.
+    /// New bitrate ceiling for every monitor (and those added later).
+    fn set_peak_kbps(&mut self, kbps: u32) {
+        self.defaults.peak_kbps = kbps;
+        for s in self.slots.values() {
+            s.pipeline.set_peak_kbps(kbps);
+        }
+    }
+
     fn output_name(&self, id: MonitorId) -> Option<String> {
         self.slots.get(&id).map(|s| s.pipeline.output().0.clone())
     }

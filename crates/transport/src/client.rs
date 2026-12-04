@@ -48,6 +48,69 @@ pub struct LinkStats {
     pub rtt_ms: f32,
     /// Frames lost since the session started.
     pub lost: u64,
+    /// Bitrate ceiling the server applies now, kbit/s (0 = not told yet).
+    pub limit_kbps: u32,
+}
+
+/// How often the link report goes to the server (rate control).
+const FEEDBACK_EVERY: Duration = Duration::from_millis(500);
+/// The best (lowest) arrival offset is looked for over this long.
+const BASELINE_SPAN: Duration = Duration::from_secs(10);
+
+/// What the server needs to adapt the bitrate: losses and how late frames
+/// arrive compared with the best case (a queue building up on the path).
+#[derive(Default)]
+struct Feedback {
+    frames: u32,
+    lost: u32,
+    /// Sum of arrival offsets this window (local µs − server µs).
+    offset_sum: i128,
+    /// Minimum offset: this bucket and the previous one (each half of
+    /// `BASELINE_SPAN`), so old minima expire.
+    min_now: Option<i64>,
+    min_prev: Option<i64>,
+    bucket_since: Option<Instant>,
+}
+
+impl Feedback {
+    fn frame(&mut self, offset: i64) {
+        self.frames += 1;
+        self.offset_sum += offset as i128;
+        self.min_now = Some(self.min_now.map_or(offset, |m| m.min(offset)));
+    }
+
+    fn report(&mut self, rtt_ms: f64) -> headset_workspaces_protocol::Stats {
+        let baseline = match (self.min_now, self.min_prev) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let queue_delay_us = match (self.frames, baseline) {
+            (0, _) | (_, None) => 0,
+            (n, Some(b)) => ((self.offset_sum / n as i128) as i64 - b).max(0) as u32,
+        };
+        let total = self.frames + self.lost;
+        let stats = headset_workspaces_protocol::Stats {
+            loss_ppm: if total == 0 {
+                0
+            } else {
+                (self.lost as u64 * 1_000_000 / total as u64) as u32
+            },
+            rtt_us: if rtt_ms.is_finite() {
+                (rtt_ms * 1000.0) as u32
+            } else {
+                0
+            },
+            queue_delay_us,
+            frames: self.frames,
+        };
+        let since = *self.bucket_since.get_or_insert_with(Instant::now);
+        if since.elapsed() >= BASELINE_SPAN / 2 {
+            self.min_prev = self.min_now.take();
+            self.bucket_since = Some(Instant::now());
+        }
+        (self.frames, self.lost, self.offset_sum) = (0, 0, 0);
+        stats
+    }
 }
 
 /// `1.2.3.4`, `1.2.3.4:5`, `::1`, `[::1]:5`, `host`, `host:5`.
@@ -126,6 +189,8 @@ pub async fn run_client(
     let mut report =
         tokio::time::interval_at(tokio::time::Instant::now() + REPORT_EVERY, REPORT_EVERY);
     let mut stats = Stats::default();
+    let mut feedback = Feedback::default();
+    let mut feedback_tick = tokio::time::interval(FEEDBACK_EVERY);
     let mut seq = 0u32;
     let mut mic_seq = 0u32;
     // Audio captured before this session is stale.
@@ -168,6 +233,7 @@ pub async fn run_client(
                 streams.entry(monitor).or_default().reasm.push_with(p, |ev| match ev {
                     Reassembled::Frame(f) => {
                         let (len, key) = (f.data.len() as u64, f.key);
+                        feedback.frame(now_us() as i64 - f.timestamp as i64);
                         match sink(monitor, f) {
                             Delivery::Accepted => {
                                 stats.frames += 1;
@@ -187,6 +253,7 @@ pub async fn run_client(
                     }
                     Reassembled::NeedKeyFrame { lost_frames } => {
                         stats.lost += lost_frames as u64;
+                        feedback.lost += lost_frames;
                         tracing::warn!("VR-{}: lost {lost_frames} frame(s), waiting for IDR", monitor.0 + 1);
                         true
                     }
@@ -200,6 +267,10 @@ pub async fn run_client(
             msg = ctl_rx.recv() => match msg? {
                 Some(Control::Pong { client_time, .. }) => {
                     stats.rtt_ms = (now_us() - client_time) as f64 / 1e3;
+                }
+                Some(Control::RateLimit { kbps }) => {
+                    tracing::info!("server bitrate limit {kbps} kbps");
+                    stats.limit_kbps = kbps;
                 }
                 Some(Control::Layout { monitors }) => {
                     tracing::info!("layout: {monitors:?}");
@@ -229,6 +300,9 @@ pub async fn run_client(
             _ = ping.tick() => {
                 seq += 1;
                 ctl_tx.send(&Control::Ping { seq, client_time: now_us() }).await?;
+            }
+            _ = feedback_tick.tick() => {
+                media.send(&Media::Stats(feedback.report(stats.rtt_ms)))?;
             }
             _ = report.tick() => {
                 let s = stats.report();
@@ -264,6 +338,7 @@ struct Stats {
     /// Cumulative.
     sink_drops: u64,
     rtt_ms: f64,
+    limit_kbps: u32,
 }
 
 impl Default for Stats {
@@ -276,6 +351,7 @@ impl Default for Stats {
             lost: 0,
             sink_drops: 0,
             rtt_ms: f64::NAN,
+            limit_kbps: 0,
         }
     }
 }
@@ -288,6 +364,7 @@ impl Stats {
             mbps: (self.bytes as f64 * 8.0 / secs / 1e6) as f32,
             rtt_ms: self.rtt_ms as f32,
             lost: self.lost,
+            limit_kbps: self.limit_kbps,
         };
         tracing::info!(
             "{:.1} fps, {:.2} Mbit/s, key {}, lost {}, consumer drops {}, rtt {:.1} ms",

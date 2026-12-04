@@ -9,12 +9,12 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 pub mod video;
 
 /// Bumped on every incompatible change; checked in the handshake.
-pub const PROTOCOL_VERSION: u32 = 10;
+pub const PROTOCOL_VERSION: u32 = 11;
 
 /// QUIC ALPN identifier.
 /// Carries the protocol version, so a mismatched peer fails the TLS
 /// handshake instead of misparsing messages (keep in sync, see test).
-pub const ALPN: &[u8] = b"headset-workspaces/10";
+pub const ALPN: &[u8] = b"headset-workspaces/11";
 
 /// Default server UDP port.
 pub const DEFAULT_PORT: u16 = 47800;
@@ -148,6 +148,11 @@ pub enum Control {
     Text(Vec<TextOp>),
     /// Client → server: the controller ray as a mouse.
     Pointer(PointerEvent),
+    /// Server → client: the video bitrate ceiling per monitor now in
+    /// force (adapted to the link from `Media::Stats`).
+    RateLimit {
+        kbps: u32,
+    },
     /// Client app lost or regained XR focus (TZ §7.5).
     ClientFocus {
         focused: bool,
@@ -278,13 +283,15 @@ pub struct VideoPacket {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Stats {
-    /// Packet loss in parts per million over the report window.
+    /// Frames lost, parts per million of frames, over the report window.
     pub loss_ppm: u32,
     pub rtt_us: u32,
-    /// Change of one-way delay over the window, µs (positive = queue growing).
-    pub delay_trend_us: i32,
-    pub decode_time_us: u32,
-    pub queue_depth: u16,
+    /// How much later than at best frames arrive (average over the window
+    /// minus the minimum of the last seconds), µs: a queue building up
+    /// somewhere on the path.
+    pub queue_delay_us: u32,
+    /// Frames received in the window.
+    pub frames: u32,
 }
 
 #[derive(Debug, thiserror::Error)]
