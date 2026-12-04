@@ -262,6 +262,12 @@ async fn stream(
     let mut keyboard: Option<crate::vkbd::VirtualKeyboard> = None;
     // The controller ray as a mouse (created on first use).
     let mut pointer: Option<crate::vptr::VirtualPointer> = None;
+    // Text field focus on the desktop → the headset shows its keyboard.
+    let (im_tx, mut im_rx) = mpsc::unbounded_channel::<bool>();
+    let _input_method =
+        tokio::task::block_in_place(|| crate::im::InputMethod::start(im_tx.clone()))
+            .inspect_err(|e| tracing::warn!("input method (keyboard follows text focus): {e:#}"))
+            .ok();
     // Bitrate adapted to the link from the client's reports.
     let mut rate = crate::rate::RateController::new(monitors.defaults.peak_kbps);
     ctl_tx
@@ -381,6 +387,16 @@ async fn stream(
                         Err(e) => tracing::warn!("add monitor: {e:#}"),
                     }
                 }
+                Some(Control::MoveMonitor { id, left }) => {
+                    match tokio::task::block_in_place(|| monitors.move_slot(id, left)) {
+                        Ok(true) => {
+                            tracing::info!("client: VR-{} moved {}", id.0 + 1, if left { "left" } else { "right" });
+                            ctl_tx.send(&monitors.layout()).await?;
+                        }
+                        Ok(false) => {}
+                        Err(e) => tracing::warn!("move monitor: {e:#}"),
+                    }
+                }
                 Some(Control::RemoveMonitor { id }) => {
                     match tokio::task::block_in_place(|| monitors.remove(id)) {
                         Ok(true) => {
@@ -420,6 +436,9 @@ async fn stream(
                 }
                 _ => {}
             },
+            Some(active) = im_rx.recv() => {
+                ctl_tx.send(&Control::TextFocus { active }).await?;
+            }
             r = media.closed() => return r,
         }
     }
@@ -447,6 +466,8 @@ struct Monitors {
     deferred: Option<(MonitorId, BTreeMap<MonitorId, Position>)>,
     /// Monitors and workspace placement remembered between sessions.
     state: State,
+    /// Slots left to right (may hold slots not present now).
+    order: Vec<MonitorId>,
 }
 
 struct Slot {
@@ -484,6 +505,7 @@ impl Monitors {
             layouts,
             backend,
             deferred: None,
+            order: Vec::new(),
             state: State::load(),
         })
     }
@@ -526,10 +548,33 @@ impl Monitors {
         (mode.width as f64 / scale).round() as i32
     }
 
-    /// Positions for a set of (slot, mode, scale): flush, left to right by rank.
+    /// Puts `id` into the left-to-right order if it isn't there: where its
+    /// default rank falls among the others (VR-1 middle, odd right, even
+    /// left), so the default arc stays as it was.
+    fn place_in_order(&mut self, id: MonitorId) {
+        if self.order.contains(&id) {
+            return;
+        }
+        let at = self
+            .order
+            .iter()
+            .position(|o| Self::rank(*o) > Self::rank(id))
+            .unwrap_or(self.order.len());
+        self.order.insert(at, id);
+    }
+
+    fn order_of(&self, id: MonitorId) -> usize {
+        self.order
+            .iter()
+            .position(|o| *o == id)
+            .unwrap_or(usize::MAX)
+    }
+
+    /// Positions for a set of (slot, mode, scale): flush, left to right in
+    /// the user's order.
     fn arrange(&self, members: &[(MonitorId, Mode, f64)]) -> BTreeMap<MonitorId, Position> {
         let mut sorted = members.to_vec();
-        sorted.sort_by_key(|(id, ..)| Self::rank(*id));
+        sorted.sort_by_key(|(id, ..)| (self.order_of(*id), Self::rank(*id)));
         let mut x = self.base_x;
         let mut out = BTreeMap::new();
         for (id, mode, scale) in sorted {
@@ -603,6 +648,7 @@ impl Monitors {
                 None => return Ok(None),
             },
         };
+        self.place_in_order(id);
         let mut members = self.members();
         members.push((id, mode, scale));
         let target = self.arrange(&members);
@@ -683,6 +729,14 @@ impl Monitors {
     /// Creates the monitors of the last session (VR-1 at least), on the
     /// same slots and in the same modes. Blocking.
     fn restore(&mut self) -> Result<()> {
+        // The user's left-to-right order, as last arranged.
+        self.order = self
+            .state
+            .order
+            .iter()
+            .filter(|&&s| s < self.max)
+            .map(|&s| MonitorId(s))
+            .collect();
         let mut saved = self.state.monitors.clone();
         saved.retain(|m| m.slot < self.max);
         saved.sort_by_key(|m| m.slot);
@@ -713,7 +767,47 @@ impl Monitors {
         Ok(())
     }
 
+    /// Moves a slot one place left / right among the present monitors.
+    /// Returns false at the edge. Blocking.
+    fn move_slot(&mut self, id: MonitorId, left: bool) -> Result<bool> {
+        if !self.slots.contains_key(&id) {
+            return Ok(false);
+        }
+        let mut present: Vec<MonitorId> = self.slots.keys().copied().collect();
+        present.sort_by_key(|p| (self.order_of(*p), Self::rank(*p)));
+        let i = present.iter().position(|p| *p == id).expect("present");
+        let j = match (left, i) {
+            (true, 0) => return Ok(false),
+            (true, i) => i - 1,
+            (false, i) if i + 1 == present.len() => return Ok(false),
+            (false, i) => i + 1,
+        };
+        let neighbour = present[j];
+        let (a, b) = (self.order_of(id), self.order_of(neighbour));
+        self.order.swap(a, b);
+        let target = self.arrange(&self.members());
+        // Park the mover beyond everything first: then every move goes into
+        // free space (Hyprland warns about overlapping monitors otherwise).
+        let far = self
+            .slots
+            .values()
+            .map(|s| s.position.x + Self::logical_width(s.mode, s.scale))
+            .max()
+            .unwrap_or(self.base_x)
+            + 1000;
+        let park = Position { x: far, y: 0 };
+        let mode = self.effective(self.slots[&id].mode);
+        let slot = self.slots.get_mut(&id).expect("present");
+        self.backend
+            .configure_output(slot.pipeline.output(), mode, park, slot.scale)?;
+        slot.position = park;
+        self.move_now(&target, None)?;
+        self.save_monitors();
+        Ok(true)
+    }
+
     fn save_monitors(&mut self) {
+        self.state.order = self.order.iter().map(|id| id.0).collect();
         self.state.monitors = self
             .slots
             .iter()

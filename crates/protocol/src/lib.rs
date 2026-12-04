@@ -9,12 +9,12 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 pub mod video;
 
 /// Bumped on every incompatible change; checked in the handshake.
-pub const PROTOCOL_VERSION: u32 = 11;
+pub const PROTOCOL_VERSION: u32 = 13;
 
 /// QUIC ALPN identifier.
 /// Carries the protocol version, so a mismatched peer fails the TLS
 /// handshake instead of misparsing messages (keep in sync, see test).
-pub const ALPN: &[u8] = b"headset-workspaces/11";
+pub const ALPN: &[u8] = b"headset-workspaces/13";
 
 /// Default server UDP port.
 pub const DEFAULT_PORT: u16 = 47800;
@@ -121,6 +121,13 @@ pub enum Control {
     RemoveMonitor {
         id: MonitorId,
     },
+    /// Client → server: move a VR monitor one place left / right among the
+    /// others (arc and compositor layout); the server answers with a new
+    /// `Layout`.
+    MoveMonitor {
+        id: MonitorId,
+        left: bool,
+    },
     StreamConfig(StreamConfig),
 
     /// Ask the encoder for an intra-refresh wave (not a full keyframe).
@@ -152,6 +159,11 @@ pub enum Control {
     /// force (adapted to the link from `Media::Stats`).
     RateLimit {
         kbps: u32,
+    },
+    /// Server → client: a text field on the desktop got / lost focus (the
+    /// headset can show / hide its keyboard).
+    TextFocus {
+        active: bool,
     },
     /// Client app lost or regained XR focus (TZ §7.5).
     ClientFocus {

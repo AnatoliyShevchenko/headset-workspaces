@@ -67,6 +67,8 @@ pub enum Action {
     },
     AddMonitor,
     RemoveMonitor(MonitorId),
+    /// Move a monitor one place left (true) / right among the others.
+    MoveMonitor(MonitorId, bool),
     SetPassthrough(bool),
     Recenter,
     /// New width of a 1080p monitor, metres.
@@ -897,8 +899,20 @@ fn contents(ui: &mut egui::Ui, m: &Model, selected: &mut MonitorId, actions: &mu
                             *selected = info.id;
                         }
                     }
-                    ui.add_space(12.0);
                     let connected = t.connect && st.connected;
+                    // Left to right as on the arc (and in Hyprland).
+                    let mut by_x: Vec<&MonitorInfo> = m.monitors.clone();
+                    by_x.sort_by_key(|i| i.x);
+                    let at = by_x.iter().position(|i| i.id == *selected);
+                    let can_left = connected && at.is_some_and(|i| i > 0);
+                    let can_right = connected && at.is_some_and(|i| i + 1 < by_x.len());
+                    if ui.add_enabled(can_left, egui::Button::new("Влево")).clicked() {
+                        actions.push(Action::MoveMonitor(*selected, true));
+                    }
+                    if ui.add_enabled(can_right, egui::Button::new("Вправо")).clicked() {
+                        actions.push(Action::MoveMonitor(*selected, false));
+                    }
+                    ui.add_space(12.0);
                     if ui
                         .add_enabled(
                             connected && m.monitors.len() < 3,
@@ -1071,7 +1085,7 @@ fn fingerprint(m: &Model, selected: MonitorId) -> String {
         s.stats.limit_kbps,
         m.monitors
             .iter()
-            .map(|i| (i.id, i.width, i.height, i.scale_milli))
+            .map(|i| (i.id, i.width, i.height, i.scale_milli, i.x))
             .collect::<Vec<_>>(),
         m.passthrough,
     ) + &format!(

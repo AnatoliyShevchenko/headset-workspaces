@@ -63,6 +63,7 @@ fn main() -> Result<()> {
         },
         stats: None,
         pin: pin.clone(),
+        text_focus: None,
     };
 
     // stdout writes happen on a plain thread so a slow player never blocks

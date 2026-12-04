@@ -4,6 +4,7 @@ mod backend;
 mod capture;
 mod cleanup;
 mod encode;
+mod im;
 mod keepalive;
 mod mic;
 mod pairing;

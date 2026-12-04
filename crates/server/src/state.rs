@@ -16,6 +16,10 @@ pub struct State {
     pub monitors: Vec<SavedMonitor>,
     /// Workspace id → slot it was on when the last session ended.
     pub workspaces: BTreeMap<i64, u8>,
+    /// Slots left to right as the user arranged them (empty: the default,
+    /// VR-1 in the middle).
+    #[serde(default)]
+    pub order: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -75,9 +79,14 @@ mod tests {
                 scale: 4.0 / 3.0,
             }],
             workspaces: BTreeMap::from([(3, 1), (7, 2)]),
+            order: vec![2, 0, 1],
         };
         let back: State = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
         assert_eq!(back.monitors, s.monitors);
         assert_eq!(back.workspaces, s.workspaces);
+        assert_eq!(back.order, s.order);
+        // state written before the order existed still loads
+        let old: State = serde_json::from_str(r#"{"monitors":[],"workspaces":{}}"#).unwrap();
+        assert!(old.order.is_empty());
     }
 }

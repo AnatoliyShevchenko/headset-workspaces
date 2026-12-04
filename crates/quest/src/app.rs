@@ -246,6 +246,10 @@ fn run(app: &AndroidApp) -> Res<()> {
     let mut ray_mouse = crate::raymouse::RayMouse::default();
     let mut last_frame = std::time::Instant::now();
     // The system keyboard (Gboard…) as a desktop keyboard.
+    // The keyboard follows text focus on the desktop: (wanted, since) to
+    // ride out quick hops between fields; `auto_shown` = we opened it.
+    let mut focus_wish: Option<(bool, std::time::Instant)> = None;
+    let mut auto_shown = false;
     let mut keyboard = jni_env(app)
         .and_then(|env| crate::text::Keyboard::new(app, env))
         .inspect_err(|e| warn!("system keyboard unavailable: {e}"))
@@ -498,6 +502,11 @@ fn run(app: &AndroidApp) -> Res<()> {
                 } => set_mode = Some((id, width, height, scale_milli)),
                 Action::AddMonitor => add_monitor = true,
                 Action::RemoveMonitor(id) => remove_monitor = Some(id),
+                Action::MoveMonitor(id, left) => {
+                    if let Some(v) = &video {
+                        v.move_monitor(id, left);
+                    }
+                }
                 Action::SetPassthrough(on) => toggle_passthrough |= on != mixed_reality,
                 Action::Recenter => recenter = true,
                 Action::TrustNewCertificate => {
@@ -512,6 +521,7 @@ fn run(app: &AndroidApp) -> Res<()> {
                         let show = !k.is_shown();
                         info!("system keyboard {}", if show { "on" } else { "off" });
                         k.set_shown(app, env, show);
+                        auto_shown = false; // the user decides now
                     }
                 }
                 Action::SetSound(on) => {
@@ -570,6 +580,27 @@ fn run(app: &AndroidApp) -> Res<()> {
             match crate::speaker::Speaker::start(v.jitter()) {
                 Ok(s) => speaker = Some(s),
                 Err(e) => warn!("{e} (retrying in 2 s)"),
+            }
+        }
+        if let Some(v) = &video
+            && let Some(active) = v.take_text_focus()
+        {
+            focus_wish = Some((active, std::time::Instant::now()));
+        }
+        if let Some((active, since)) = focus_wish
+            && since.elapsed() >= Duration::from_millis(250)
+            && let Some(k) = keyboard.as_mut()
+            && let Ok(env) = jni_env(app)
+        {
+            focus_wish = None;
+            if active && !k.is_shown() {
+                info!("text field focused: showing the keyboard");
+                k.set_shown(app, env, true);
+                auto_shown = true;
+            } else if !active && k.is_shown() && auto_shown {
+                info!("text field left: hiding the keyboard");
+                k.set_shown(app, env, false);
+                auto_shown = false;
             }
         }
         if let Some(k) = keyboard.as_mut() {
