@@ -85,7 +85,9 @@ impl Pipeline {
                 .name(format!("video-VR-{}", cfg.id.0 + 1))
                 .spawn(move || {
                     if let Err(e) = run(cfg, &ctl, &tx, &layouts, &ready_tx) {
-                        tracing::error!("video pipeline: {e:#}");
+                        if !cleanup::shutting_down() {
+                            tracing::error!("video pipeline: {e:#}");
+                        }
                         let _ = ready_tx.send(Err(e));
                     }
                 })?
@@ -205,13 +207,22 @@ fn stream(
             Next::Reconfigure(m, s, p) => (m, s, p),
             // Hyprland sometimes changes the buffer constraints once more
             // after a mode change has settled: a new session fixes it.
-            Next::Reopen(e) => {
+            Next::Reopen { error: e, frames } => {
+                if cleanup::shutting_down() {
+                    return Ok(()); // our output was just removed
+                }
                 reopens.retain(|t| t.elapsed() < std::time::Duration::from_secs(10));
                 reopens.push(std::time::Instant::now());
                 if reopens.len() > 5 {
                     bail!("capture keeps failing: {e:#}");
                 }
-                tracing::warn!("{}: {e:#}; restarting capture", output.0);
+                // Right after an output appears or changes mode, Hyprland
+                // settles its buffer constraints once more: expected.
+                if frames == 0 {
+                    tracing::debug!("{}: {e:#}; capture reopened", output.0);
+                } else {
+                    tracing::warn!("{}: {e:#}; restarting capture", output.0);
+                }
                 drop(enc);
                 drop(cap);
                 continue;
@@ -268,8 +279,12 @@ fn open_capture(output: &OutputName, mode: Mode) -> Result<(Capturer, u32, u32)>
 enum Next {
     Stop,
     Reconfigure(Mode, f64, Position),
-    /// The capture session failed (e.g. buffer constraints changed).
-    Reopen(anyhow::Error),
+    /// The capture session failed (e.g. buffer constraints changed) after
+    /// this many frames.
+    Reopen {
+        error: anyhow::Error,
+        frames: u64,
+    },
 }
 
 /// Streams frames until `stop`, a reconfiguration request or a capture
@@ -283,6 +298,7 @@ fn encode_until_reconfigure(
     tx: &mpsc::Sender<EncodedFrame>,
 ) -> Result<Next> {
     let mut stats = StageStats::default();
+    let mut frames = 0u64;
     loop {
         if ctl.stop.load(Ordering::SeqCst) {
             return Ok(Next::Stop);
@@ -299,8 +315,9 @@ fn encode_until_reconfigure(
         let f = match cap.finish() {
             Ok(f) => f,
             Err(_) if ctl.stop.load(Ordering::SeqCst) => return Ok(Next::Stop),
-            Err(e) => return Ok(Next::Reopen(e)),
+            Err(error) => return Ok(Next::Reopen { error, frames }),
         };
+        frames += 1;
         let waited = t_wait.elapsed();
         // Next frame goes into the other buffer while we encode this one.
         cap.begin();

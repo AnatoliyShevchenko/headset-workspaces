@@ -73,6 +73,24 @@ impl Drop for Mic {
 /// Whether RECORD_AUDIO is granted; if not and `request`, asks for it (the
 /// system dialog shows up; the answer arrives later: check again).
 pub fn has_permission(app: &AndroidApp, env: *mut jni_sys::JNIEnv, request: bool) -> Res<bool> {
+    // Called every second while waiting: the main thread never returns to
+    // Java, so local references must be freed here (a frame frees them all).
+    unsafe {
+        let f = &**env;
+        if (f.PushLocalFrame.unwrap())(env, 16) != 0 {
+            return Err("PushLocalFrame failed".into());
+        }
+        let r = check_permission(app, env, request);
+        (f.PopLocalFrame.unwrap())(env, ptr::null_mut());
+        r
+    }
+}
+
+unsafe fn check_permission(
+    app: &AndroidApp,
+    env: *mut jni_sys::JNIEnv,
+    request: bool,
+) -> Res<bool> {
     let activity = app.activity_as_ptr() as jni_sys::jobject;
     unsafe {
         let f = &**env;

@@ -72,44 +72,16 @@ pub struct Keyboard {
 impl Keyboard {
     /// Loads the Java class (from our APK) and registers `onEdit`.
     pub fn new(app: &AndroidApp, env: *mut jni_sys::JNIEnv) -> Res<Self> {
-        let activity = app.activity_as_ptr() as jni_sys::jobject;
+        // Local references made here are freed with the frame; the class
+        // survives as a global reference.
         let class = unsafe {
             let f = &**env;
-            // App classes aren't visible to FindClass on a native thread:
-            // go through the activity's class loader.
-            let act_class = (f.GetObjectClass.unwrap())(env, activity);
-            let get_loader = (f.GetMethodID.unwrap())(
-                env,
-                act_class,
-                c"getClassLoader".as_ptr(),
-                c"()Ljava/lang/ClassLoader;".as_ptr(),
-            );
-            let loader =
-                (f.CallObjectMethodA.unwrap())(env, activity, get_loader, std::ptr::null());
-            let loader_class = (f.GetObjectClass.unwrap())(env, loader);
-            let load = (f.GetMethodID.unwrap())(
-                env,
-                loader_class,
-                c"loadClass".as_ptr(),
-                c"(Ljava/lang/String;)Ljava/lang/Class;".as_ptr(),
-            );
-            let name = (f.NewStringUTF.unwrap())(env, CLASS.as_ptr());
-            let args = [jni_sys::jvalue { l: name }];
-            let class = (f.CallObjectMethodA.unwrap())(env, loader, load, args.as_ptr());
-            if (f.ExceptionCheck.unwrap())(env) != 0 || class.is_null() {
-                (f.ExceptionClear.unwrap())(env);
-                return Err("TextInput class not found (classes.dex missing?)".into());
+            if (f.PushLocalFrame.unwrap())(env, 16) != 0 {
+                return Err("PushLocalFrame failed".into());
             }
-            let methods = [jni_sys::JNINativeMethod {
-                name: c"onEdit".as_ptr() as *mut _,
-                signature: c"(ILjava/lang/String;I)V".as_ptr() as *mut _,
-                fnPtr: on_edit as *mut std::ffi::c_void,
-            }];
-            if (f.RegisterNatives.unwrap())(env, class, methods.as_ptr(), 1) != 0 {
-                (f.ExceptionClear.unwrap())(env);
-                return Err("RegisterNatives(TextInput.onEdit) failed".into());
-            }
-            (f.NewGlobalRef.unwrap())(env, class) as jni_sys::jclass
+            let r = load_class(app, env);
+            (f.PopLocalFrame.unwrap())(env, std::ptr::null_mut());
+            r?
         };
         let (tx, edits) = channel();
         *EDITS.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
@@ -162,6 +134,49 @@ impl Keyboard {
             self.typist.apply(e, &mut ops);
         }
         ops
+    }
+}
+
+/// Loads `TextInput` through the activity's class loader, registers
+/// `onEdit`, and returns a global reference to the class.
+unsafe fn load_class(app: &AndroidApp, env: *mut jni_sys::JNIEnv) -> Res<jni_sys::jclass> {
+    let activity = app.activity_as_ptr() as jni_sys::jobject;
+    unsafe {
+        let f = &**env;
+        // App classes aren't visible to FindClass on a native thread:
+        // go through the activity's class loader.
+        let act_class = (f.GetObjectClass.unwrap())(env, activity);
+        let get_loader = (f.GetMethodID.unwrap())(
+            env,
+            act_class,
+            c"getClassLoader".as_ptr(),
+            c"()Ljava/lang/ClassLoader;".as_ptr(),
+        );
+        let loader = (f.CallObjectMethodA.unwrap())(env, activity, get_loader, std::ptr::null());
+        let loader_class = (f.GetObjectClass.unwrap())(env, loader);
+        let load = (f.GetMethodID.unwrap())(
+            env,
+            loader_class,
+            c"loadClass".as_ptr(),
+            c"(Ljava/lang/String;)Ljava/lang/Class;".as_ptr(),
+        );
+        let name = (f.NewStringUTF.unwrap())(env, CLASS.as_ptr());
+        let args = [jni_sys::jvalue { l: name }];
+        let class = (f.CallObjectMethodA.unwrap())(env, loader, load, args.as_ptr());
+        if (f.ExceptionCheck.unwrap())(env) != 0 || class.is_null() {
+            (f.ExceptionClear.unwrap())(env);
+            return Err("TextInput class not found (classes.dex missing?)".into());
+        }
+        let methods = [jni_sys::JNINativeMethod {
+            name: c"onEdit".as_ptr() as *mut _,
+            signature: c"(ILjava/lang/String;I)V".as_ptr() as *mut _,
+            fnPtr: on_edit as *mut std::ffi::c_void,
+        }];
+        if (f.RegisterNatives.unwrap())(env, class, methods.as_ptr(), 1) != 0 {
+            (f.ExceptionClear.unwrap())(env);
+            return Err("RegisterNatives(TextInput.onEdit) failed".into());
+        }
+        Ok((f.NewGlobalRef.unwrap())(env, class) as jni_sys::jclass)
     }
 }
 

@@ -247,6 +247,8 @@ fn run(app: &AndroidApp) -> Res<()> {
         .ok();
     // Desktop sound: plays while wanted and visible.
     let mut speaker: Option<crate::speaker::Speaker> = None;
+    // A failed start is retried, but not every frame.
+    let mut speaker_tried: Option<std::time::Instant> = None;
     if choice.sound
         && let Some(v) = &video
     {
@@ -552,10 +554,12 @@ fn run(app: &AndroidApp) -> Res<()> {
             speaker = None;
         } else if speaker.is_none()
             && let Some(v) = &video
+            && speaker_tried.is_none_or(|t| t.elapsed() >= Duration::from_secs(2))
         {
+            speaker_tried = Some(std::time::Instant::now());
             match crate::speaker::Speaker::start(v.jitter()) {
                 Ok(s) => speaker = Some(s),
-                Err(e) => warn!("{e}"),
+                Err(e) => warn!("{e} (retrying in 2 s)"),
             }
         }
         if let Some(k) = keyboard.as_mut() {

@@ -14,6 +14,13 @@ use std::sync::Mutex;
 use crate::backend::{CompositorBackend, OutputName, hyprland::HyprlandBackend};
 
 static CREATED: Mutex<Vec<OutputName>> = Mutex::new(Vec::new());
+/// Set once `remove_all` runs: pipelines losing their output then is
+/// expected, not an error.
+static SHUTTING_DOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn shutting_down() -> bool {
+    SHUTTING_DOWN.load(std::sync::atomic::Ordering::SeqCst)
+}
 static DISABLED: Mutex<Vec<OutputName>> = Mutex::new(Vec::new());
 /// Audio defaults we took over: ("sink" | "source", our node, previous).
 static AUDIO_DEFAULTS: Mutex<Vec<(&'static str, &'static str, String)>> = Mutex::new(Vec::new());
@@ -167,6 +174,7 @@ pub fn remove(name: &OutputName) {
 /// first, so the desktop never ends up with no monitor, then headless
 /// outputs removed.
 pub fn remove_all() {
+    SHUTTING_DOWN.store(true, std::sync::atomic::Ordering::SeqCst);
     // Sound and microphone back to what they were, our nodes gone.
     let defaults = std::mem::take(&mut *AUDIO_DEFAULTS.lock().unwrap_or_else(|e| e.into_inner()));
     for (kind, ours, previous) in defaults {
