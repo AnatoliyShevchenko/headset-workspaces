@@ -75,7 +75,25 @@ apk="$OUT/headset-workspaces-quest.apk"
 echo "built $apk ($(du -h "$apk" | cut -f1))"
 
 if (( INSTALL )); then
-  adb install -r "$apk"
+  # The app's files (config with the token, panel choices) die with the app
+  # if it is ever uninstalled: keep a copy on this machine, put it back if
+  # it is gone after installing.
+  files="/sdcard/Android/data/$PACKAGE/files"
+  backup="${XDG_CONFIG_HOME:-$HOME/.config}/headset-workspaces/quest"
+  mkdir -p "$backup" && chmod 700 "$backup"   # config holds the token
+  for f in config panel pins; do
+    adb pull "$files/$f" "$backup/$f" >/dev/null 2>&1 || true
+  done
+  # Not incremental: the whole APK is on the headset before "Success"
+  # (incremental installs keep streaming afterwards; suspected in a case
+  # where the app was removed with its files).
+  adb install -r --no-incremental "$apk"
+  for f in config panel pins; do
+    if [[ -f "$backup/$f" ]] && ! adb shell test -f "$files/$f"; then
+      adb shell mkdir -p "$files"
+      adb push "$backup/$f" "$files/$f" >/dev/null && echo "restored $f from $backup"
+    fi
+  done
 fi
 if (( RUN )); then
   adb shell am force-stop "$PACKAGE"

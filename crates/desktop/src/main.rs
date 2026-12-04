@@ -21,16 +21,26 @@ fn main() -> Result<()> {
         .with_writer(std::io::stderr)
         .init();
 
-    const USAGE: &str = "usage: headset-workspaces-desktop HOST[:PORT] [--token TOKEN] [--sound] | mpv --profile=low-latency --untimed --demuxer-lavf-format=hevc -\n\
+    const USAGE: &str = "usage: headset-workspaces-desktop HOST[:PORT] [--token TOKEN] [--pin FINGERPRINT] [--sound] | mpv --profile=low-latency --untimed --demuxer-lavf-format=hevc -\n\
         (token: `headset-workspaces-server token` on the server, or env HW_TOKEN;\n\
+        --pin: the server certificate fingerprint to require (`headset-workspaces-server token`\n\
+        prints it; without it any certificate is accepted and its fingerprint logged);\n\
         --sound: ask for the desktop sound, which is then discarded — for testing)";
     let mut args = std::env::args().skip(1);
     let (mut target, mut token) = (None, std::env::var("HW_TOKEN").ok());
     let mut sound = false;
+    let mut pin = headset_workspaces_transport::Pin::default();
     while let Some(a) = args.next() {
         match a.as_str() {
             "--token" => token = Some(args.next().context(USAGE)?),
             "--sound" => sound = true,
+            "--pin" => {
+                let s = args.next().context(USAGE)?;
+                pin.expected = Some(
+                    headset_workspaces_transport::parse_fingerprint(&s)
+                        .context("--pin: 32 bytes in hex, colons optional")?,
+                );
+            }
             _ if target.is_none() => target = Some(a),
             _ => bail!("{USAGE}"),
         }
@@ -49,6 +59,7 @@ fn main() -> Result<()> {
             reliable_video: false,
         },
         stats: None,
+        pin: pin.clone(),
     };
 
     // stdout writes happen on a plain thread so a slow player never blocks
@@ -92,5 +103,13 @@ fn main() -> Result<()> {
     ));
     drop(out_tx);
     let _ = writer.join();
+    if pin.expected.is_none()
+        && let Some(fp) = pin.seen()
+    {
+        tracing::info!(
+            "server certificate {} (not pinned: pass --pin to require it)",
+            headset_workspaces_transport::fingerprint_hex(&fp)
+        );
+    }
     result
 }

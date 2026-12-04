@@ -844,6 +844,7 @@ dependencies = [
  "headset-workspaces-protocol",
  "quinn",
  "rcgen",
+ "ring",
  "rustls",
  "tokio",
  "tracing",

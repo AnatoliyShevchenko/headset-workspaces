@@ -34,6 +34,12 @@ fn main() -> Result<()> {
         Some("serve") => serve_cmd(std::env::args().skip(2).collect()),
         Some("token") => {
             println!("{}", pairing::load_or_create()?.0);
+            // stderr: stdout stays just the token, for scripts
+            let fp = pairing::identity()?.fingerprint();
+            eprintln!(
+                "certificate fingerprint {}",
+                headset_workspaces_transport::fingerprint_hex(&fp)
+            );
             Ok(())
         }
         _ => {

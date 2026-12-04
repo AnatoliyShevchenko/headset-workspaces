@@ -52,6 +52,30 @@ pub fn load_or_create() -> Result<(String, PathBuf)> {
     Ok((token, path))
 }
 
+/// The server's TLS identity, generated on first use and kept (clients pin
+/// its fingerprint): `server-cert.der` / `server-key.der` (mode 0600).
+pub fn identity() -> Result<headset_workspaces_transport::Identity> {
+    let dir = config_dir()?;
+    let (cert, key) = (dir.join("server-cert.der"), dir.join("server-key.der"));
+    if let (Ok(cert_der), Ok(key_der)) = (std::fs::read(&cert), std::fs::read(&key)) {
+        return Ok(headset_workspaces_transport::Identity { cert_der, key_der });
+    }
+    let id = headset_workspaces_transport::Identity::generate()?;
+    std::fs::create_dir_all(&dir)?;
+    for (path, data) in [(&key, &id.key_der), (&cert, &id.cert_der)] {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)
+            .with_context(|| format!("create {}", path.display()))?;
+        f.write_all(data)?;
+    }
+    tracing::info!("generated the server certificate in {}", dir.display());
+    Ok(id)
+}
+
 /// Comparison whose timing doesn't depend on where the strings differ.
 pub fn matches(expected: &str, given: &str) -> bool {
     let (a, b) = (expected.as_bytes(), given.as_bytes());

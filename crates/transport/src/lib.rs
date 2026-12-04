@@ -4,12 +4,13 @@
 //! reliable unidirectional stream of whole frames, like RDP: late but never
 //! lost, so no keyframe storms.
 //!
-//! Security: the server uses a fresh self-signed certificate and the client
-//! does not verify it yet (LAN debugging). TODO: pin the certificate
-//! fingerprint on first connect (TOFU).
+//! Security: the server keeps one self-signed certificate ([`Identity`],
+//! stored by the server); the client pins its SHA-256 fingerprint on first
+//! connect (trust on first use, [`Pin`]) and from then on refuses any other
+//! — before the pairing token is sent.
 
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -49,15 +50,84 @@ fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
+/// SHA-256 of a certificate (DER).
+pub type Fingerprint = [u8; 32];
+
+pub fn fingerprint(der: &[u8]) -> Fingerprint {
+    let d = ring::digest::digest(&ring::digest::SHA256, der);
+    d.as_ref().try_into().expect("SHA-256 is 32 bytes")
+}
+
+/// `ab:cd:…`, 32 bytes.
+pub fn fingerprint_hex(fp: &Fingerprint) -> String {
+    fp.iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+/// Inverse of [`fingerprint_hex`] (colons optional).
+pub fn parse_fingerprint(s: &str) -> Option<Fingerprint> {
+    let hex: String = s.chars().filter(|c| *c != ':').collect();
+    if hex.len() != 64 {
+        return None;
+    }
+    let mut fp = [0u8; 32];
+    for (i, b) in fp.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(fp)
+}
+
+/// The server's certificate and key (DER), kept across restarts so clients
+/// can pin it.
+pub struct Identity {
+    pub cert_der: Vec<u8>,
+    pub key_der: Vec<u8>,
+}
+
+impl Identity {
+    pub fn generate() -> Result<Self> {
+        let cert = rcgen::generate_simple_self_signed(vec!["headset-workspaces".into()])?;
+        Ok(Self {
+            cert_der: cert.cert.der().to_vec(),
+            key_der: cert.signing_key.serialize_der(),
+        })
+    }
+
+    pub fn fingerprint(&self) -> Fingerprint {
+        fingerprint(&self.cert_der)
+    }
+}
+
+/// What the client trusts: the pinned fingerprint (none yet: trust on
+/// first use), and the fingerprint the server actually showed.
+#[derive(Clone, Default)]
+pub struct Pin {
+    pub expected: Option<Fingerprint>,
+    pub seen: Arc<Mutex<Option<Fingerprint>>>,
+}
+
+impl Pin {
+    pub fn seen(&self) -> Option<Fingerprint> {
+        *self.seen.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The server showed a different certificate than pinned.
+    pub fn mismatch(&self) -> Option<Fingerprint> {
+        self.seen()
+            .filter(|s| self.expected.is_some_and(|e| e != *s))
+    }
+}
+
 pub struct Server {
     endpoint: quinn::Endpoint,
 }
 
 impl Server {
-    pub fn bind(addr: SocketAddr) -> Result<Self> {
-        let cert = rcgen::generate_simple_self_signed(vec!["headset-workspaces".into()])?;
-        let cert_der = CertificateDer::from(cert.cert.der().to_vec());
-        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()));
+    pub fn bind(addr: SocketAddr, identity: &Identity) -> Result<Self> {
+        let cert_der = CertificateDer::from(identity.cert_der.clone());
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(identity.key_der.clone()));
 
         let mut tls = rustls::ServerConfig::builder_with_provider(crypto_provider())
             .with_protocol_versions(&[&rustls::version::TLS13])?
@@ -100,11 +170,15 @@ impl Server {
 }
 
 /// Connects to a server and opens the control stream.
-pub async fn connect(server: SocketAddr) -> Result<Session> {
+pub async fn connect(server: SocketAddr, pin: &Pin) -> Result<Session> {
+    let verifier = PinnedCert {
+        provider: crypto_provider(),
+        pin: pin.clone(),
+    };
     let mut tls = rustls::ClientConfig::builder_with_provider(crypto_provider())
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .dangerous()
-        .with_custom_certificate_verifier(Arc::new(AcceptAnyCert(crypto_provider())))
+        .with_custom_certificate_verifier(Arc::new(verifier))
         .with_no_client_auth();
     tls.alpn_protocols = vec![ALPN.to_vec()];
     let mut config = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
@@ -271,20 +345,39 @@ impl MediaChannel {
     }
 }
 
-/// Accepts any server certificate (see module docs).
+/// Self-signed certificates checked by fingerprint, not by a CA.
 #[derive(Debug)]
-struct AcceptAnyCert(Arc<rustls::crypto::CryptoProvider>);
+struct PinnedCert {
+    provider: Arc<rustls::crypto::CryptoProvider>,
+    pin: Pin,
+}
 
-impl rustls::client::danger::ServerCertVerifier for AcceptAnyCert {
+impl std::fmt::Debug for Pin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Pin")
+            .field("expected", &self.expected.map(|e| fingerprint_hex(&e)))
+            .finish()
+    }
+}
+
+impl rustls::client::danger::ServerCertVerifier for PinnedCert {
     fn verify_server_cert(
         &self,
-        _: &CertificateDer<'_>,
+        end_entity: &CertificateDer<'_>,
         _: &[CertificateDer<'_>],
         _: &ServerName<'_>,
         _: &[u8],
         _: UnixTime,
     ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        Ok(rustls::client::danger::ServerCertVerified::assertion())
+        let fp = fingerprint(end_entity);
+        *self.pin.seen.lock().unwrap_or_else(|e| e.into_inner()) = Some(fp);
+        match self.pin.expected {
+            Some(e) if e != fp => Err(rustls::Error::General(format!(
+                "server certificate changed (now {})",
+                fingerprint_hex(&fp)
+            ))),
+            _ => Ok(rustls::client::danger::ServerCertVerified::assertion()),
+        }
     }
 
     fn verify_tls12_signature(
@@ -297,7 +390,7 @@ impl rustls::client::danger::ServerCertVerifier for AcceptAnyCert {
             message,
             cert,
             dss,
-            &self.0.signature_verification_algorithms,
+            &self.provider.signature_verification_algorithms,
         )
     }
 
@@ -311,12 +404,14 @@ impl rustls::client::danger::ServerCertVerifier for AcceptAnyCert {
             message,
             cert,
             dss,
-            &self.0.signature_verification_algorithms,
+            &self.provider.signature_verification_algorithms,
         )
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        self.0.signature_verification_algorithms.supported_schemes()
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
     }
 }
 
@@ -367,7 +462,11 @@ mod tests {
 
     #[tokio::test]
     async fn reliable_frames_bigger_than_the_window() {
-        let server = Server::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let server = Server::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            &Identity::generate().unwrap(),
+        )
+        .unwrap();
         let addr = server.local_addr().unwrap();
         let srv = tokio::spawn(async move {
             let s = server.accept().await.unwrap();
@@ -390,7 +489,7 @@ mod tests {
             while let Ok(Some(_)) = rx.recv().await {}
         });
 
-        let c = connect(addr).await.unwrap();
+        let c = connect(addr, &Pin::default()).await.unwrap();
         let (media, mut tx, _rx) = c.split();
         // a stream only shows up at the peer once something is written
         tx.send(&Control::Ping {
@@ -416,7 +515,11 @@ mod tests {
 
     #[tokio::test]
     async fn control_and_datagrams_roundtrip() {
-        let server = Server::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let server = Server::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            &Identity::generate().unwrap(),
+        )
+        .unwrap();
         let addr = server.local_addr().unwrap();
         let srv = tokio::spawn(async move {
             let s = server.accept().await.unwrap();
@@ -441,7 +544,7 @@ mod tests {
             let _ = rx.recv().await;
         });
 
-        let c = connect(addr).await.unwrap();
+        let c = connect(addr, &Pin::default()).await.unwrap();
         let (media, mut tx, mut rx) = c.split();
         tx.send(&Control::Ping {
             seq: 1,
@@ -464,5 +567,43 @@ mod tests {
         assert_eq!(frame.data.len(), 10_000);
         tx.close("done");
         srv.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pinned_certificate() {
+        let id = Identity::generate().unwrap();
+        let fp = id.fingerprint();
+        assert_eq!(parse_fingerprint(&fingerprint_hex(&fp)), Some(fp));
+        let server = Server::bind("127.0.0.1:0".parse().unwrap(), &id).unwrap();
+        let addr = server.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let _ = server.accept().await;
+            }
+        });
+
+        // first use: anything goes, and we learn the fingerprint
+        let pin = Pin::default();
+        let _ = connect(addr, &pin).await;
+        assert_eq!(pin.seen(), Some(fp));
+
+        // pinned and matching: fine
+        let ok = Pin {
+            expected: Some(fp),
+            ..Default::default()
+        };
+        assert!(connect(addr, &ok).await.is_ok());
+
+        // pinned to something else: refused, and the mismatch is known
+        let other = Pin {
+            expected: Some([7; 32]),
+            ..Default::default()
+        };
+        let err = connect(addr, &other).await.err().expect("must fail");
+        assert!(
+            format!("{err:#}").contains("certificate changed"),
+            "{err:#}"
+        );
+        assert_eq!(other.mismatch(), Some(fp));
     }
 }

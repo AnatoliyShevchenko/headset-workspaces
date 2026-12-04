@@ -309,6 +309,31 @@ impl Config {
     }
 }
 
+/// Server certificate fingerprints pinned on first connect, by server
+/// name: `pins` next to the config (`name=ab:cd:…`).
+pub type Pins = BTreeMap<String, headset_workspaces_transport::Fingerprint>;
+
+pub fn load_pins(dir: &Path) -> Pins {
+    read_lines(&dir.join("pins"))
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(k, v)| Some((k, headset_workspaces_transport::parse_fingerprint(&v)?)))
+        .collect()
+}
+
+pub fn save_pins(dir: &Path, pins: &Pins) -> Result<()> {
+    let mut text = String::from("# server certificates trusted on first connect\n");
+    for (name, fp) in pins {
+        text += &format!(
+            "{name}={}\n",
+            headset_workspaces_transport::fingerprint_hex(fp)
+        );
+    }
+    let tmp = dir.join("pins.tmp");
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, dir.join("pins")).context("write pins")
+}
+
 /// Saves the panel's choice next to the config.
 pub fn save_choice(dir: &Path, servers: &[Server], c: &Choice) -> Result<()> {
     let mut text = String::from("# written by the control panel\n");

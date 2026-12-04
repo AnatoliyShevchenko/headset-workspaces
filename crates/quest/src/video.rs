@@ -128,10 +128,18 @@ impl Drop for Video {
 }
 
 impl Video {
-    pub fn start(servers: Vec<Server>, economy: Economy, target: Target) -> Result<Self> {
+    pub fn start(
+        servers: Vec<Server>,
+        economy: Economy,
+        target: Target,
+        dir: std::path::PathBuf,
+    ) -> Result<Self> {
+        let pins = crate::config::load_pins(&dir);
         let link = Arc::new(Link {
             servers,
             economy,
+            pins: Mutex::new(pins),
+            dir,
             state: Mutex::new(LinkState {
                 target,
                 generation: 0,
@@ -195,6 +203,29 @@ impl Video {
                 }
             );
         }
+    }
+
+    /// Forgets the trusted certificate of the current server (it changed
+    /// and the user trusts the new one) and reconnects.
+    pub fn trust_new_certificate(&self) {
+        let name = {
+            let st = self.link.lock();
+            self.link
+                .servers
+                .get(st.target.server)
+                .map(|s| s.name.clone())
+        };
+        if let Some(name) = name {
+            let mut pins = self.link.pins.lock().unwrap_or_else(|e| e.into_inner());
+            pins.remove(&name);
+            if let Err(e) = crate::config::save_pins(&self.link.dir, &pins) {
+                warn!("saving pins: {e:#}");
+            }
+            info!("{name}: forgot the trusted certificate");
+        }
+        let mut st = self.link.lock();
+        st.status.cert_changed = None;
+        st.generation += 1;
     }
 
     pub fn servers(&self) -> &[Server] {
@@ -451,6 +482,7 @@ fn network_loop(
             s.address = Some(index);
             s.connected = false;
         });
+        let mut pin_used = headset_workspaces_transport::Pin::default();
         let result = (|| -> Result<()> {
             let ip = resolve(&address)?;
             let economy_on = economy.applies_to(ip.ip());
@@ -463,6 +495,16 @@ fn network_loop(
                 );
             }
             *link.stats.lock().unwrap_or_else(|e| e.into_inner()) = LinkStats::default();
+            let pin = headset_workspaces_transport::Pin {
+                expected: link
+                    .pins
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&server.name)
+                    .copied(),
+                ..Default::default()
+            };
+            pin_used = pin.clone();
             let client = ClientConfig {
                 server: ip,
                 token: server.token.clone(),
@@ -476,13 +518,32 @@ fn network_loop(
                     reliable_video: economy_on,
                 },
                 stats: Some(link.stats.clone()),
+                pin: pin.clone(),
             };
             let on_layout = |monitors: &[MonitorInfo]| {
                 // The first Layout comes right after the handshake.
                 link.set_status(|s| {
                     s.connected = true;
                     s.error = None;
+                    s.cert_changed = None;
                 });
+                // Trust on first use: remember this server's certificate.
+                if pin.expected.is_none()
+                    && let Some(fp) = pin.seen()
+                {
+                    let mut pins = link.pins.lock().unwrap_or_else(|e| e.into_inner());
+                    if !pins.contains_key(&server.name) {
+                        pins.insert(server.name.clone(), fp);
+                        if let Err(e) = crate::config::save_pins(&link.dir, &pins) {
+                            warn!("saving pins: {e:#}");
+                        }
+                        info!(
+                            "{}: trusting certificate {}",
+                            server.name,
+                            headset_workspaces_transport::fingerprint_hex(&fp)
+                        );
+                    }
+                }
                 let _ = layout_tx.try_send(monitors.to_vec());
             };
             let session = run_client(
@@ -542,8 +603,18 @@ fn network_loop(
             }
             Err(e) => {
                 warn!("{address}: {e:#}");
-                link.set_status(|s| s.error = Some(format!("{e:#}")));
-                next = index + 1;
+                let changed = pin_used
+                    .mismatch()
+                    .map(|fp| headset_workspaces_transport::fingerprint_hex(&fp));
+                link.set_status(|s| {
+                    s.error = Some(format!("{e:#}"));
+                    s.cert_changed = changed.clone();
+                });
+                // Another route reaches the same server (and certificate):
+                // only move on for network failures.
+                if changed.is_none() {
+                    next = index + 1;
+                }
             }
         }
         link.set_status(|s| s.connected = false);
@@ -578,6 +649,9 @@ pub struct Status {
     pub economy: bool,
     /// Last failure, until a session succeeds.
     pub error: Option<String>,
+    /// The server showed another certificate than the trusted one (its
+    /// fingerprint): not connecting until the user trusts it.
+    pub cert_changed: Option<String>,
     pub stats: LinkStats,
 }
 
@@ -592,6 +666,9 @@ struct Link {
     servers: Vec<Server>,
     /// Bitrate / fps ceilings of the economy stream.
     economy: Economy,
+    /// Trusted server certificates by server name; where they are saved.
+    pins: Mutex<crate::config::Pins>,
+    dir: std::path::PathBuf,
     state: Mutex<LinkState>,
     stats: Arc<Mutex<LinkStats>>,
 }

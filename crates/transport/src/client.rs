@@ -32,6 +32,8 @@ pub struct ClientConfig {
     pub server: SocketAddr,
     pub token: String,
     pub capabilities: Capabilities,
+    /// The server certificate to expect (pinned on first use).
+    pub pin: crate::Pin,
     /// Where to publish the link stats (e.g. for an in-headset overlay),
     /// updated every couple of seconds.
     pub stats: Option<Arc<Mutex<LinkStats>>>,
@@ -84,7 +86,7 @@ pub async fn run_client(
 ) -> Result<()> {
     let start = Instant::now();
     let now_us = || start.elapsed().as_micros() as u64;
-    let session = crate::connect(cfg.server).await?;
+    let session = crate::connect(cfg.server, &cfg.pin).await?;
     let (media, mut ctl_tx, mut ctl_rx) = session.split();
     let reliable = cfg.capabilities.reliable_video;
     let shared_stats = cfg.stats.clone();

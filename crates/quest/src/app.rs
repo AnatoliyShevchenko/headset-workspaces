@@ -182,8 +182,13 @@ fn run(app: &AndroidApp) -> Res<()> {
                 connect: true,
             };
             Some(
-                crate::video::Video::start(client_cfg.servers.clone(), client_cfg.economy, target)
-                    .map_err(|e| format!("{e:#}"))?,
+                crate::video::Video::start(
+                    client_cfg.servers.clone(),
+                    client_cfg.economy,
+                    target,
+                    config_dir.clone(),
+                )
+                .map_err(|e| format!("{e:#}"))?,
             )
         }
         true => {
@@ -495,6 +500,11 @@ fn run(app: &AndroidApp) -> Res<()> {
                 Action::RemoveMonitor(id) => remove_monitor = Some(id),
                 Action::SetPassthrough(on) => toggle_passthrough |= on != mixed_reality,
                 Action::Recenter => recenter = true,
+                Action::TrustNewCertificate => {
+                    if let Some(v) = &video {
+                        v.trust_new_certificate();
+                    }
+                }
                 Action::ShowKeyboard => {
                     if let Some(k) = keyboard.as_mut()
                         && let Ok(env) = jni_env(app)

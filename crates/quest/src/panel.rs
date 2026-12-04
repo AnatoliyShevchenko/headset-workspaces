@@ -83,6 +83,8 @@ pub enum Action {
     SetSound(bool),
     /// Show the system keyboard (text to the desktop).
     ShowKeyboard,
+    /// The server's certificate changed and the user trusts the new one.
+    TrustNewCertificate,
 }
 
 /// Distance steps and limits, metres.
@@ -698,6 +700,20 @@ fn strip(ui: &mut egui::Ui, rect: egui::Rect, m: &Model, actions: &mut Vec<Actio
 fn status_line(ui: &mut egui::Ui, m: &Model) {
     let (t, st) = (m.target, m.status);
     let server = m.servers.get(t.server);
+    if t.connect && !st.connected && st.cert_changed.is_some() {
+        let (r, _) = ui.allocate_exact_size(Vec2::splat(14.0), egui::Sense::hover());
+        ui.painter()
+            .circle_filled(r.center(), 6.0, Color32::from_rgb(230, 90, 70));
+        ui.label(
+            RichText::new(format!(
+                "{}: сертификат сервера изменился — открой панель",
+                server.map_or("?", |s| s.name.as_str())
+            ))
+            .strong()
+            .color(Color32::from_rgb(240, 150, 90)),
+        );
+        return;
+    }
     let (dot, text) = match (t.connect, st.connected) {
         (false, _) => (Color32::GRAY, "Отключено".to_owned()),
         (true, true) => (
@@ -770,6 +786,24 @@ fn contents(ui: &mut egui::Ui, m: &Model, selected: &mut MonitorId, actions: &mu
             });
         });
         if t.connect
+            && !st.connected
+            && let Some(fp) = &st.cert_changed
+        {
+            // Not a network hiccup: someone else may be answering.
+            ui.label(
+                RichText::new(
+                    "Сертификат сервера изменился. Если ты пересоздал сервер или его ключ — доверься; иначе это может быть чужой сервер.",
+                )
+                .color(Color32::from_rgb(240, 150, 90)),
+            );
+            ui.horizontal(|ui| {
+                let short: String = fp.chars().take(23).collect();
+                ui.label(RichText::new(format!("новый: {short}…")).small().color(Color32::GRAY));
+                if ui.button("Доверять новому").clicked() {
+                    actions.push(Action::TrustNewCertificate);
+                }
+            });
+        } else if t.connect
             && !st.connected
             && let Some(e) = &st.error
         {
@@ -1027,7 +1061,7 @@ fn fingerprint(m: &Model, selected: MonitorId) -> String {
         s.connected,
         s.address,
         s.economy,
-        s.error,
+        (&s.error, &s.cert_changed),
         s.stats.fps,
         s.stats.mbps,
         s.stats.rtt_ms,

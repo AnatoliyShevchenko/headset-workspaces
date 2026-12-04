@@ -42,7 +42,12 @@ pub struct ServeConfig {
 }
 
 pub async fn serve(listen: SocketAddr, cfg: ServeConfig, token: String) -> Result<()> {
-    let server = Server::bind(listen)?;
+    let identity = pairing::identity()?;
+    let server = Server::bind(listen, &identity)?;
+    tracing::info!(
+        "certificate fingerprint {} (the headset pins it on first connect)",
+        headset_workspaces_transport::fingerprint_hex(&identity.fingerprint())
+    );
     tracing::info!("listening on {} (QUIC/UDP)", server.local_addr()?);
     loop {
         let session = server.accept().await?;
