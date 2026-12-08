@@ -477,6 +477,103 @@ fn view_cmd(args: Vec<String>) -> Result<()> {
     result
 }
 
+/// Waits until a live Hyprland and its Wayland socket are there, and puts
+/// `HYPRLAND_INSTANCE_SIGNATURE` / `WAYLAND_DISPLAY` into our environment —
+/// a systemd user service gets neither, or stale ones from an earlier
+/// session. Returns the instance signature. Must run before any other
+/// thread starts (it sets environment variables).
+fn wait_for_session() -> Result<String> {
+    use backend::hyprland::HyprlandBackend;
+    let runtime = std::path::PathBuf::from(
+        std::env::var_os("XDG_RUNTIME_DIR").context("XDG_RUNTIME_DIR is not set")?,
+    );
+    let mut said = false;
+    loop {
+        // The given instance if it answers, else the newest one that does.
+        let given = std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE")
+            .and_then(|_| HyprlandBackend::connect().ok())
+            .filter(|h| h.alive());
+        let hyprland = match given {
+            Some(h) => Ok(h),
+            None => HyprlandBackend::discover(),
+        };
+        let found = hyprland.as_ref().ok().and_then(|h| {
+            let sig = h.instance_signature()?.to_owned();
+            // Its own socket (lock file), else the given one, else the newest.
+            let socket = h
+                .wayland_display()
+                .filter(|s| runtime.join(s).exists())
+                .or_else(|| wayland_socket(&runtime))?;
+            Some((sig, socket))
+        });
+        if let Some((sig, socket)) = found {
+            for (var, value) in [
+                ("HYPRLAND_INSTANCE_SIGNATURE", &sig),
+                ("WAYLAND_DISPLAY", &socket),
+            ] {
+                if std::env::var(var).ok().as_ref() != Some(value) {
+                    if std::env::var_os(var).is_some() {
+                        tracing::info!("{var}: the given value is stale, using {value}");
+                    }
+                    // SAFETY: no other thread exists yet (see above).
+                    unsafe { std::env::set_var(var, value) };
+                }
+            }
+            tracing::info!("Hyprland {sig} on {socket}");
+            return Ok(sig);
+        }
+        if !said {
+            match &hyprland {
+                Err(e) => tracing::info!("waiting for Hyprland: {e:#}"),
+                Ok(_) => tracing::info!("waiting for Hyprland's Wayland socket"),
+            }
+            said = true;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    }
+}
+
+/// `$WAYLAND_DISPLAY` if its socket exists, else the newest `wayland-N`
+/// socket in the runtime directory.
+fn wayland_socket(runtime: &std::path::Path) -> Option<String> {
+    use std::os::unix::fs::FileTypeExt;
+    if let Some(name) = std::env::var_os("WAYLAND_DISPLAY")
+        && runtime.join(&name).exists()
+    {
+        return Some(name.to_string_lossy().into_owned());
+    }
+    std::fs::read_dir(runtime)
+        .ok()?
+        .flatten()
+        .filter(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            name.starts_with("wayland-")
+                && !name.ends_with(".lock")
+                && e.file_type().is_ok_and(|t| t.is_socket())
+        })
+        .max_by_key(|e| e.metadata().and_then(|m| m.modified()).ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+}
+
+/// Resolves when that Hyprland instance stops answering (twice in a row,
+/// 5 s apart): the server then exits with an error, and as a service is
+/// restarted onto the new instance.
+async fn hyprland_gone() {
+    let mut misses = 0;
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        let alive = tokio::task::spawn_blocking(|| {
+            backend::hyprland::HyprlandBackend::connect().is_ok_and(|h| h.alive())
+        })
+        .await
+        .unwrap_or(false);
+        misses = if alive { 0 } else { misses + 1 };
+        if misses >= 2 {
+            return;
+        }
+    }
+}
+
 /// M1: QUIC server; a client gets one VR monitor while connected.
 fn serve_cmd(args: Vec<String>) -> Result<()> {
     let mut it = args.into_iter();
@@ -507,6 +604,9 @@ fn serve_cmd(args: Vec<String>) -> Result<()> {
             other => anyhow::bail!("unknown argument {other}"),
         }
     }
+    // As a systemd user service we may start before Hyprland and without
+    // its environment: wait for it and find it ourselves.
+    let instance = wait_for_session()?;
     // Never leave a stray monitor behind (TZ §4.2) — nor one a killed
     // earlier run left.
     cleanup::recover_leftovers();
@@ -523,7 +623,14 @@ fn serve_cmd(args: Vec<String>) -> Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    let result = rt.block_on(serve::serve(listen, cfg, token));
+    let result = rt.block_on(async {
+        tokio::select! {
+            r = serve::serve(listen, cfg, token) => r,
+            () = hyprland_gone() => {
+                Err(anyhow::anyhow!("Hyprland {instance} went away"))
+            }
+        }
+    });
     cleanup::remove_all();
     result
 }

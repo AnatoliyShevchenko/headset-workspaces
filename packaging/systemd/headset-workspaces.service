@@ -1,0 +1,16 @@
+[Unit]
+Description=headset-workspaces server: Hyprland monitors in a Meta Quest
+Documentation=https://github.com/AnatoliyShevchenko/headset-workspaces
+
+[Service]
+# Waits for Hyprland and finds it (and its Wayland socket) by itself.
+# Extra options (--bitrate, --mode, --keep-physical, …):
+#   systemctl --user edit headset-workspaces
+ExecStart=/usr/bin/headset-workspaces-server serve
+# SIGTERM: physical monitors, sound and microphone are put back.
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=10
+
+[Install]
+WantedBy=default.target

@@ -70,6 +70,51 @@ impl HyprlandBackend {
         })
     }
 
+    /// The newest instance whose IPC actually answers, whatever the
+    /// environment says (a crashed Hyprland leaves its socket file behind;
+    /// a service may have inherited a stale signature).
+    pub fn discover() -> Result<Self> {
+        let runtime = std::env::var_os("XDG_RUNTIME_DIR").context("XDG_RUNTIME_DIR is not set")?;
+        let base = PathBuf::from(runtime).join("hypr");
+        let mut found: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(&base)
+            .with_context(|| format!("read {}", base.display()))?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.join(".socket.sock").exists())
+            .filter_map(|p| Some((p.metadata().ok()?.modified().ok()?, p)))
+            .collect();
+        found.sort_by_key(|f| std::cmp::Reverse(f.0)); // newest first
+        found
+            .into_iter()
+            .map(|(_, dir)| Self {
+                dir,
+                disabled: HashMap::new(),
+            })
+            .find(|b| b.alive())
+            .context("no running Hyprland instance answers")
+    }
+
+    /// The IPC socket answers (not just exists).
+    pub fn alive(&self) -> bool {
+        self.request("j/version").is_ok_and(|r| !r.is_empty())
+    }
+
+    /// This instance's Wayland socket name, from its `hyprland.lock`
+    /// (second line: `wayland-N`).
+    pub fn wayland_display(&self) -> Option<String> {
+        let lock = std::fs::read_to_string(self.dir.join("hyprland.lock")).ok()?;
+        lock.lines()
+            .nth(1)
+            .map(str::trim)
+            .filter(|s| s.starts_with("wayland-"))
+            .map(str::to_owned)
+    }
+
+    /// The instance signature (its directory name under `$XDG_RUNTIME_DIR/hypr`).
+    pub fn instance_signature(&self) -> Option<&str> {
+        self.dir.file_name()?.to_str()
+    }
+
     /// Sends a raw IPC command (`j/monitors`, `eval …`, `output …`).
     pub fn request(&self, cmd: &str) -> Result<String> {
         let path = self.dir.join(".socket.sock");

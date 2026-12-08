@@ -1,0 +1,70 @@
+# Maintainer: Anatoliy Shevchenko
+# Server side of headset-workspaces (the Quest app is an APK in the
+# GitHub releases). Builds the default branch from GitHub, not your local
+# checkout:
+#   cd packaging/arch && makepkg -si
+pkgname=headset-workspaces-git
+pkgver=r0
+pkgrel=1
+pkgdesc='Hyprland monitors in a Meta Quest 3: virtual monitors, sound, microphone and input over the network (server)'
+arch=('x86_64')
+url='https://github.com/AnatoliyShevchenko/headset-workspaces'
+license=('MIT OR Apache-2.0')
+depends=(
+  'ffmpeg'    # VA-API HEVC encoding
+  'gcc-libs'
+  'glibc'
+  'hyprland'
+  'libdrm'
+  'libpulse'  # pactl: the virtual microphone and sound output
+  'libva'
+  'mesa'      # GBM + the VA-API driver (AMD / Intel GPUs)
+)
+makedepends=('cargo' 'clang' 'git' 'pkgconf')
+optdepends=(
+  'pipewire-pulse: sound in the headset and the headset microphone'
+  'mpv: watching the stream on another PC (headset-workspaces-desktop)'
+)
+provides=('headset-workspaces')
+conflicts=('headset-workspaces')
+# makepkg's C LTO (-flto) turns ring's C objects into GCC bitcode that
+# rust-lld can't link.
+options=('!lto')
+source=("headset-workspaces::git+${url}.git")
+sha256sums=('SKIP')
+
+pkgver() {
+  cd headset-workspaces
+  printf 'r%s.%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+}
+
+prepare() {
+  cd headset-workspaces
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd headset-workspaces
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release \
+    -p headset-workspaces-server -p headset-workspaces-desktop
+}
+
+check() {
+  cd headset-workspaces
+  export RUSTUP_TOOLCHAIN=stable
+  cargo test --frozen --release \
+    -p headset-workspaces-protocol -p headset-workspaces-transport -p headset-workspaces-server
+}
+
+package() {
+  cd headset-workspaces
+  install -Dm755 target/release/headset-workspaces-server -t "$pkgdir/usr/bin"
+  install -Dm755 target/release/headset-workspaces-desktop -t "$pkgdir/usr/bin"
+  install -Dm644 packaging/systemd/headset-workspaces.service \
+    -t "$pkgdir/usr/lib/systemd/user"
+  install -Dm644 README.md -t "$pkgdir/usr/share/doc/$pkgname"
+  install -Dm644 LICENSE-MIT LICENSE-APACHE -t "$pkgdir/usr/share/licenses/$pkgname"
+}
