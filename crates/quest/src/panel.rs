@@ -22,7 +22,9 @@ use openxr as xr;
 use crate::arc::Anchor;
 use crate::config::{EconomyMode, RouteKind, Server, route_kind};
 use crate::controls::{Pointer, Ray};
+use crate::pairing::PairView;
 use crate::video::{Status, Target};
+use headset_workspaces_transport::pair::Found;
 
 /// Panel size in metres and in pixels; egui works in points of
 /// `PIXELS_PER_POINT` pixels.
@@ -87,6 +89,11 @@ pub enum Action {
     ShowKeyboard,
     /// The server's certificate changed and the user trusts the new one.
     TrustNewCertificate,
+    /// Look for servers on the LAN.
+    Discover,
+    PairWith(Found),
+    SubmitPin(String),
+    ClosePairing,
 }
 
 /// Distance steps and limits, metres.
@@ -110,6 +117,8 @@ const WIDTH_MAX: f32 = 3.0;
 /// What the panel shows.
 pub struct Model<'a> {
     pub servers: &'a [Server],
+    /// Searching / pairing in progress (replaces the controls).
+    pub pairing: Option<PairView>,
     pub target: &'a Target,
     pub status: &'a Status,
     pub monitors: Vec<&'a MonitorInfo>,
@@ -145,6 +154,8 @@ pub struct Panel {
     start: Instant,
     /// Monitor whose mode / removal the panel acts on.
     selected: MonitorId,
+    /// PIN digits typed so far.
+    pin_entry: String,
     /// Trigger state of each hand last frame (clicks are edges).
     was_pressed: [bool; 2],
     /// Hand that last pointed at the panel (gets the clicks).
@@ -326,6 +337,7 @@ impl Panel {
             beam,
             start: Instant::now(),
             selected: MonitorId(0),
+            pin_entry: String::new(),
             was_pressed: [false; 2],
             hand: 1,
             hover: None,
@@ -472,10 +484,11 @@ impl Panel {
         let mut actions = Vec::new();
         let hover = self.hover;
         let selected = &mut self.selected;
+        let pin_entry = &mut self.pin_entry;
         let open = self.open;
         let out = self.ctx.run_ui(raw, |ui| {
             if open {
-                contents(ui, model, selected, &mut actions);
+                contents(ui, model, selected, pin_entry, &mut actions);
             } else {
                 strip(ui, region(false).rect_points(), model, &mut actions);
             }
@@ -679,6 +692,129 @@ pub(crate) fn beam(ray: Ray, t: f32) -> Option<(xr::Posef, xr::Extent2Df)> {
     ))
 }
 
+/// Searching for servers and pairing: the list found, the PIN keypad.
+fn pairing_ui(
+    ui: &mut egui::Ui,
+    view: &PairView,
+    servers: &[Server],
+    pin_entry: &mut String,
+    actions: &mut Vec<Action>,
+) {
+    let warn = Color32::from_rgb(240, 150, 90);
+    match view {
+        PairView::Searching => {
+            ui.label(RichText::new("Ищу серверы в сети…").heading());
+        }
+        PairView::Found(found) if found.is_empty() => {
+            ui.label(RichText::new("Серверы не найдены").heading());
+            ui.label(
+                "Сервер запущен? На компе должен быть открыт UDP 47801 для домашней сети \
+                 (ufw). Шлем и комп — в одной сети.",
+            );
+            if ui.button("Искать ещё раз").clicked() {
+                actions.push(Action::Discover);
+            }
+        }
+        PairView::Found(found) => {
+            ui.label(RichText::new("Найдены серверы").heading());
+            egui::Grid::new("found")
+                .num_columns(4)
+                .spacing(Vec2::new(16.0, 10.0))
+                .show(ui, |ui| {
+                    for f in found {
+                        let code = headset_workspaces_transport::fingerprint_code(&f.fingerprint);
+                        ui.label(RichText::new(&f.name).strong());
+                        ui.label(RichText::new(f.addr.ip().to_string()).color(Color32::GRAY));
+                        ui.label(RichText::new(format!("код {code}")).color(Color32::GRAY));
+                        let known = servers.iter().any(|s| s.name == f.name);
+                        let label = if known {
+                            "Сопрячь заново"
+                        } else {
+                            "Сопрячь"
+                        };
+                        if !f.compatible {
+                            ui.label(RichText::new("другая версия").color(warn));
+                        } else if ui.button(label).clicked() {
+                            actions.push(Action::PairWith(f.clone()));
+                        }
+                        ui.end_row();
+                    }
+                });
+            if ui.button("Искать ещё раз").clicked() {
+                actions.push(Action::Discover);
+            }
+        }
+        PairView::Connecting(name) => {
+            ui.label(RichText::new(format!("Подключаюсь к {name}…")).heading());
+        }
+        PairView::EnterPin {
+            name,
+            attempts,
+            code,
+        } => {
+            ui.label(RichText::new(format!("PIN с экрана компа ({name})")).heading());
+            ui.label(
+                RichText::new(format!(
+                    "Код сервера: {code} — должен совпасть с кодом в уведомлении. Попыток: {attempts}"
+                ))
+                .color(warn),
+            );
+            ui.horizontal(|ui| {
+                let shown: String = (0..6)
+                    .map(|i| pin_entry.chars().nth(i).unwrap_or('_'))
+                    .enumerate()
+                    .flat_map(|(i, c)| if i == 3 { vec![' ', c] } else { vec![c] })
+                    .collect();
+                ui.label(RichText::new(shown).monospace().size(28.0));
+            });
+            let key = |ui: &mut egui::Ui, label: &str| {
+                ui.add_sized(Vec2::new(70.0, 40.0), egui::Button::new(label))
+                    .clicked()
+            };
+            egui::Grid::new("keypad")
+                .spacing(Vec2::new(8.0, 6.0))
+                .show(ui, |ui| {
+                    for row in [["1", "2", "3"], ["4", "5", "6"], ["7", "8", "9"]] {
+                        for d in row {
+                            if key(ui, d) && pin_entry.len() < 6 {
+                                pin_entry.push_str(d);
+                            }
+                        }
+                        ui.end_row();
+                    }
+                    if key(ui, "Стереть") {
+                        pin_entry.pop();
+                    }
+                    if key(ui, "0") && pin_entry.len() < 6 {
+                        pin_entry.push('0');
+                    }
+                    if ui
+                        .add_enabled(
+                            pin_entry.len() == 6,
+                            egui::Button::new("OK").min_size(Vec2::new(70.0, 40.0)),
+                        )
+                        .clicked()
+                    {
+                        actions.push(Action::SubmitPin(std::mem::take(pin_entry)));
+                    }
+                    ui.end_row();
+                });
+        }
+        PairView::Failed(e) => {
+            ui.label(RichText::new("Не получилось").heading().color(warn));
+            let e: String = e.chars().take(140).collect();
+            ui.label(e);
+            if ui.button("Искать ещё раз").clicked() {
+                actions.push(Action::Discover);
+            }
+        }
+    }
+    ui.add_space(8.0);
+    if ui.button("Закрыть").clicked() {
+        actions.push(Action::ClosePairing);
+    }
+}
+
 /// Panel background.
 const FILL: Color32 = Color32::from_rgba_premultiplied(16, 17, 21, 225);
 
@@ -758,7 +894,13 @@ fn status_line(ui: &mut egui::Ui, m: &Model) {
 }
 
 /// The panel's widgets.
-fn contents(ui: &mut egui::Ui, m: &Model, selected: &mut MonitorId, actions: &mut Vec<Action>) {
+fn contents(
+    ui: &mut egui::Ui,
+    m: &Model,
+    selected: &mut MonitorId,
+    pin_entry: &mut String,
+    actions: &mut Vec<Action>,
+) {
     let frame = egui::Frame::default()
         .fill(FILL)
         .corner_radius(18.0)
@@ -821,6 +963,12 @@ fn contents(ui: &mut egui::Ui, m: &Model, selected: &mut MonitorId, actions: &mu
         }
         ui.separator();
 
+        if let Some(view) = &m.pairing {
+            pairing_ui(ui, view, m.servers, pin_entry, actions);
+            return;
+        }
+        pin_entry.clear();
+
         egui::Grid::new("controls")
             .num_columns(2)
             .spacing(Vec2::new(14.0, 8.0))
@@ -836,6 +984,9 @@ fn contents(ui: &mut egui::Ui, m: &Model, selected: &mut MonitorId, actions: &mu
                                 ..t.clone()
                             }));
                         }
+                    }
+                    if ui.button("Найти…").clicked() {
+                        actions.push(Action::Discover);
                     }
                 });
                 ui.end_row();
@@ -1088,10 +1239,11 @@ fn fingerprint(m: &Model, selected: MonitorId) -> String {
             .map(|i| (i.id, i.width, i.height, i.scale_milli, i.x))
             .collect::<Vec<_>>(),
         m.passthrough,
-    ) + &format!(
-        "{:.2}/{:.2}/{:.2}/{:?}",
-        m.width, m.curve, m.distance, m.mic
-    )
+    ) + &format!("{:?}", m.pairing)
+        + &format!(
+            "{:.2}/{:.2}/{:.2}/{:?}",
+            m.width, m.curve, m.distance, m.mic
+        )
 }
 
 // --- small vector maths -----------------------------------------------------

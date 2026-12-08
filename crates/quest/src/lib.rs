@@ -12,6 +12,8 @@ mod controls;
 #[cfg(target_os = "android")]
 mod mic;
 #[cfg(target_os = "android")]
+mod pairing;
+#[cfg(target_os = "android")]
 mod panel;
 #[cfg(target_os = "android")]
 mod raymouse;

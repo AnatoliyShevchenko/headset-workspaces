@@ -49,11 +49,16 @@ pub async fn serve(listen: SocketAddr, cfg: ServeConfig, token: String) -> Resul
         headset_workspaces_transport::fingerprint_hex(&identity.fingerprint())
     );
     tracing::info!("listening on {} (QUIC/UDP)", server.local_addr()?);
+    let fingerprint = identity.fingerprint();
+    // Headsets on the LAN find us by broadcast.
+    if let Err(e) = crate::discovery::start(listen.port(), fingerprint) {
+        tracing::warn!("discovery: {e:#} (headsets won't find this server by themselves)");
+    }
     loop {
         let session = server.accept().await?;
         let peer = session.remote_address();
         tracing::info!("client {peer} connected");
-        match run_session(session, &cfg, &token).await {
+        match run_session(session, &cfg, &token, &fingerprint).await {
             Ok(()) => tracing::info!("client {peer} disconnected"),
             Err(e) => tracing::warn!("client {peer}: {e:#}"),
         }
@@ -74,10 +79,98 @@ async fn reject(ctl_tx: &mut ControlSender, reason: &str) -> Result<()> {
     bail!("rejected: {reason}")
 }
 
-async fn run_session(session: Session, cfg: &ServeConfig, token: &str) -> Result<()> {
+/// Pairs a new device: a PIN on the desktop, typed in the headset; the
+/// device gets its own token and the server's addresses.
+async fn pair_device(
+    ctl_tx: &mut ControlSender,
+    ctl_rx: &mut ControlReceiver,
+    device: &str,
+    fingerprint: &headset_workspaces_transport::Fingerprint,
+) -> Result<()> {
+    const ATTEMPTS: u8 = 3;
+    const VALID_FOR: Duration = Duration::from_secs(120);
+    let device: String = device
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(40)
+        .collect();
+    let pin = pairing::random_pin()?;
+    let code = headset_workspaces_transport::fingerprint_code(fingerprint);
+    let shown = format!("{} {}", &pin[..3], &pin[3..]);
+    tracing::info!("pairing «{device}»: PIN {shown}, server code {code}");
+    // Best effort: without a notification daemon the log has it.
+    let _ = tokio::process::Command::new("notify-send")
+        .args([
+            "-u",
+            "critical",
+            "-a",
+            "headset-workspaces",
+            "-t",
+            "120000",
+            &format!("Сопряжение: {device}"),
+            &format!("PIN: {shown}\nКод сервера: {code} — должен совпасть с кодом в шлеме"),
+        ])
+        .status()
+        .await;
+    ctl_tx
+        .send(&Control::PairChallenge { attempts: ATTEMPTS })
+        .await?;
+    let deadline = tokio::time::Instant::now() + VALID_FOR;
+    let mut left = ATTEMPTS;
+    loop {
+        let msg = match tokio::time::timeout_at(deadline, ctl_rx.recv()).await {
+            Ok(m) => m?,
+            Err(_) => return reject(ctl_tx, "PIN expired").await,
+        };
+        let Some(Control::PairPin { pin: given }) = msg else {
+            bail!("pairing: expected a PIN, got {msg:?}");
+        };
+        if pairing::matches(&pin, given.trim()) {
+            break;
+        }
+        left -= 1;
+        tracing::info!("pairing «{device}»: wrong PIN, {left} attempt(s) left");
+        if left == 0 {
+            return reject(ctl_tx, "wrong PIN").await;
+        }
+        ctl_tx.send(&Control::PairRetry { attempts: left }).await?;
+    }
+    let mut devices = pairing::Devices::load();
+    let token = devices.add(&device)?;
+    devices.save()?;
+    let addresses = tokio::task::spawn_blocking(pairing::host_addresses).await?;
+    tracing::info!("paired «{device}»; addresses {addresses:?}");
+    ctl_tx
+        .send(&Control::Paired {
+            name: pairing::host_name(),
+            token,
+            addresses,
+        })
+        .await?;
+    ctl_tx.finish().await;
+    Ok(())
+}
+
+async fn run_session(
+    session: Session,
+    cfg: &ServeConfig,
+    token: &str,
+    fingerprint: &headset_workspaces_transport::Fingerprint,
+) -> Result<()> {
     let (media, mut ctl_tx, mut ctl_rx) = session.split();
 
     let caps = match tokio::time::timeout(Duration::from_secs(5), ctl_rx.recv()).await {
+        Ok(Ok(Some(Control::Pair {
+            protocol_version,
+            device,
+        }))) => {
+            if protocol_version != PROTOCOL_VERSION {
+                let reason =
+                    format!("protocol {protocol_version}, server speaks {PROTOCOL_VERSION}");
+                return reject(&mut ctl_tx, &reason).await;
+            }
+            return pair_device(&mut ctl_tx, &mut ctl_rx, &device, fingerprint).await;
+        }
         Ok(Ok(Some(Control::Hello {
             protocol_version,
             token: given,
@@ -89,7 +182,7 @@ async fn run_session(session: Session, cfg: &ServeConfig, token: &str) -> Result
                 return reject(&mut ctl_tx, &reason).await;
             }
             // Before anything visible happens on the desktop.
-            if !pairing::matches(token, &given) {
+            if !pairing::token_accepted(token, &given) {
                 return reject(&mut ctl_tx, "invalid pairing token").await;
             }
             tracing::info!("hello: {capabilities:?}");

@@ -3,6 +3,7 @@
 mod backend;
 mod capture;
 mod cleanup;
+mod discovery;
 mod encode;
 mod im;
 mod keepalive;

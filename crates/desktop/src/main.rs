@@ -27,6 +27,17 @@ fn main() -> Result<()> {
         prints it; without it any certificate is accepted and its fingerprint logged);\n\
         --sound: ask for the desktop sound, which is then discarded — for testing;\n\
         --economy: the headset's economy stream (4 Mbit/s, 30 fps, reliable))";
+    // Discovery and pairing (no stream).
+    match std::env::args().nth(1).as_deref() {
+        Some("--discover") => return discover_cmd(),
+        Some("--pair") => {
+            let host = std::env::args()
+                .nth(2)
+                .context("usage: headset-workspaces-desktop --pair HOST[:PORT]")?;
+            return pair_cmd(&host);
+        }
+        _ => {}
+    }
     let mut args = std::env::args().skip(1);
     let (mut target, mut token) = (None, std::env::var("HW_TOKEN").ok());
     let mut sound = false;
@@ -116,4 +127,60 @@ fn main() -> Result<()> {
         );
     }
     result
+}
+
+/// `--discover`: servers on the LAN.
+fn discover_cmd() -> Result<()> {
+    use headset_workspaces_transport::{fingerprint_code, pair::discover};
+    let found = discover(std::time::Duration::from_secs(2))?;
+    if found.is_empty() {
+        println!(
+            "no servers answered (UDP {} open on them?)",
+            headset_workspaces_protocol::DISCOVERY_PORT
+        );
+    }
+    for f in found {
+        println!(
+            "{}\t{}\tcode {}{}",
+            f.name,
+            f.addr,
+            fingerprint_code(&f.fingerprint),
+            if f.compatible {
+                ""
+            } else {
+                "\t(other protocol version)"
+            }
+        );
+    }
+    Ok(())
+}
+
+/// `--pair HOST`: pairs like the headset does, the PIN typed here.
+fn pair_cmd(host: &str) -> Result<()> {
+    use headset_workspaces_transport::{
+        client::resolve,
+        fingerprint_hex,
+        pair::{PairStep, pair},
+    };
+    use std::io::BufRead;
+    let addr = resolve(host)?;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let (pin_tx, mut pin_rx) = tokio::sync::mpsc::unbounded_channel();
+    let paired = rt.block_on(pair(addr, None, "desktop client", &mut pin_rx, |step| {
+        if let PairStep::EnterPin { attempts, code } = step {
+            eprint!(
+                "server code {code}; PIN from the desktop notification ({attempts} attempt(s)): "
+            );
+            let mut line = String::new();
+            let _ = std::io::stdin().lock().read_line(&mut line);
+            let _ = pin_tx.send(line.trim().to_owned());
+        }
+    }))?;
+    println!("paired with {}", paired.name);
+    println!("token {}", paired.token);
+    println!("addresses {}", paired.addresses.join(", "));
+    println!("fingerprint {}", fingerprint_hex(&paired.fingerprint));
+    Ok(())
 }

@@ -81,14 +81,14 @@ if (( INSTALL )); then
   files="/sdcard/Android/data/$PACKAGE/files"
   backup="${XDG_CONFIG_HOME:-$HOME/.config}/headset-workspaces/quest"
   mkdir -p "$backup" && chmod 700 "$backup"   # config holds the token
-  for f in config panel pins; do
+  for f in config panel pins paired; do
     adb pull "$files/$f" "$backup/$f" >/dev/null 2>&1 || true
   done
   # Not incremental: the whole APK is on the headset before "Success"
   # (incremental installs keep streaming afterwards; suspected in a case
   # where the app was removed with its files).
   adb install -r --no-incremental "$apk"
-  for f in config panel pins; do
+  for f in config panel pins paired; do
     if [[ -f "$backup/$f" ]] && ! adb shell test -f "$files/$f"; then
       adb shell mkdir -p "$files"
       adb push "$backup/$f" "$files/$f" >/dev/null && echo "restored $f from $backup"

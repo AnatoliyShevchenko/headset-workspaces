@@ -139,7 +139,7 @@ impl Video {
     ) -> Result<Self> {
         let pins = crate::config::load_pins(&dir);
         let link = Arc::new(Link {
-            servers,
+            servers: Mutex::new(servers),
             economy,
             pins: Mutex::new(pins),
             dir,
@@ -214,10 +214,7 @@ impl Video {
     pub fn trust_new_certificate(&self) {
         let name = {
             let st = self.link.lock();
-            self.link
-                .servers
-                .get(st.target.server)
-                .map(|s| s.name.clone())
+            self.link.server(st.target.server).map(|s| s.name)
         };
         if let Some(name) = name {
             let mut pins = self.link.pins.lock().unwrap_or_else(|e| e.into_inner());
@@ -242,8 +239,46 @@ impl Video {
             .take()
     }
 
-    pub fn servers(&self) -> &[Server] {
-        &self.link.servers
+    pub fn servers(&self) -> Vec<Server> {
+        self.link
+            .servers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Adds (or replaces, by name) a server just paired, trusts its
+    /// certificate and saves both; returns its index.
+    pub fn add_server(
+        &self,
+        server: Server,
+        fingerprint: headset_workspaces_transport::Fingerprint,
+    ) -> usize {
+        let name = server.name.clone();
+        let index = {
+            let mut servers = self.link.servers.lock().unwrap_or_else(|e| e.into_inner());
+            let i = match servers.iter().position(|s| s.name == name) {
+                Some(i) => {
+                    servers[i] = server;
+                    i
+                }
+                None => {
+                    servers.push(server);
+                    servers.len() - 1
+                }
+            };
+            if let Err(e) = crate::config::save_paired(&self.link.dir, &servers) {
+                warn!("saving paired servers: {e:#}");
+            }
+            i
+        };
+        let mut pins = self.link.pins.lock().unwrap_or_else(|e| e.into_inner());
+        pins.insert(name.clone(), fingerprint);
+        if let Err(e) = crate::config::save_pins(&self.link.dir, &pins) {
+            warn!("saving pins: {e:#}");
+        }
+        info!("paired with {name}");
+        index
     }
 
     pub fn target(&self) -> Target {
@@ -465,8 +500,7 @@ fn network_loop(
             (st.target.clone(), st.generation)
         };
         let Some(server) = link
-            .servers
-            .get(target.server)
+            .server(target.server)
             .filter(|_| target.connect && active.load(Ordering::SeqCst))
         else {
             link.set_status(|s| {
@@ -709,7 +743,8 @@ struct LinkState {
 }
 
 struct Link {
-    servers: Vec<Server>,
+    /// Configured and paired servers (pairing adds to it).
+    servers: Mutex<Vec<Server>>,
     /// Bitrate / fps ceilings of the economy stream.
     economy: Economy,
     /// Trusted server certificates by server name; where they are saved.
@@ -722,6 +757,14 @@ struct Link {
 }
 
 impl Link {
+    fn server(&self, i: usize) -> Option<Server> {
+        self.servers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(i)
+            .cloned()
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, LinkState> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }

@@ -20,6 +20,7 @@ use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 
 pub mod client;
+pub mod pair;
 
 /// Heartbeat: a silent peer is declared gone after this (TZ §4.2).
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -64,6 +65,12 @@ pub fn fingerprint_hex(fp: &Fingerprint) -> String {
         .map(|b| format!("{b:02x}"))
         .collect::<Vec<_>>()
         .join(":")
+}
+
+/// A short code from the fingerprint (`FA-55`), to compare by eye on
+/// both ends when pairing.
+pub fn fingerprint_code(fp: &Fingerprint) -> String {
+    format!("{:02X}-{:02X}", fp[0], fp[1])
 }
 
 /// Inverse of [`fingerprint_hex`] (colons optional).

@@ -45,11 +45,17 @@ PKGBUILD собирает ветку `main` с GitHub (не твою локал�
 сеанса); если Hyprland перезапустился, служба перезапускается за ним.
 Логи: `journalctl --user -u headset-workspaces -f`.
 
-Открой порт **47800/udp** для домашней сети (и для Tailscale, если нужен),
-например с ufw:
+Открой два UDP-порта:
+
+- **47800/udp** — само подключение (видео, звук, ввод): для домашней сети
+  и для Tailscale, если нужен;
+- **47801/udp** — поиск: шлем находит серверы в домашней сети
+  широковещательным запросом (через Tailscale он не ходит, там не нужен).
+
+Например с ufw:
 
 ```sh
-sudo ufw allow from 192.168.1.0/24 to any port 47800 proto udp
+sudo ufw allow from 192.168.1.0/24 to any port 47800:47801 proto udp
 sudo ufw allow in on tailscale0 to any port 47800 proto udp
 ```
 
@@ -81,23 +87,35 @@ ExecStart=/usr/bin/headset-workspaces-server serve --bitrate 30000
 2. Скачай `headset-workspaces-quest.apk` из
    [релизов](https://github.com/AnatoliyShevchenko/headset-workspaces/releases)
    и поставь: `adb install headset-workspaces-quest.apk`.
-3. Положи в шлем конфиг с адресом сервера и токеном:
+3. Запусти **headset-workspaces** в библиотеке (Неизвестные источники).
+   Без настроенных серверов шлем сразу ищет их в домашней сети (позже —
+   «Найти…» в строке «Сервер» на панели).
+4. Выбери сервер → «Сопрячь». На компе всплывёт уведомление с PIN и кодом
+   сервера (без демона уведомлений — в логе службы). Сверь код с тем, что
+   показывает шлем, введи PIN на панели. Шлем получит свой токен, адреса
+   сервера (в том числе Tailscale) и запомнит его сертификат. Серверов
+   может быть несколько — переключаются на панели.
 
-   ```sh
-   cat > config <<EOF
-   server.desktop=192.168.1.10, 100.64.0.10   # LAN, потом Tailscale
-   token.desktop=<вывод headset-workspaces-server token>
-   EOF
-   adb push config /sdcard/Android/data/dev.headsetworkspaces.quest/files/config
-   ```
+   Устройства, сопряжённые с сервером, — в
+   `~/.config/headset-workspaces/devices.json`; удали запись, чтобы
+   отозвать доступ.
 
-   Серверов может быть несколько (`server.laptop=…`, `token.laptop=…`) —
-   переключаются на панели. Прочие ключи (`filter`, `width`, `distance`,
-   `curve`, `economy`, …) описаны в `crates/quest/src/config.rs`.
-4. Запусти **headset-workspaces** в библиотеке (Неизвестные источники).
-   При первом подключении шлем запоминает сертификат сервера; если
-   сертификат сменится, шлем не подключится, пока не нажмёшь «Доверять
-   новому» на панели.
+   Если сертификат сервера сменится, шлем не подключится, пока не нажмёшь
+   «Доверять новому» на панели.
+
+Без поиска (другая сеть, поиск заблокирован) сервер можно прописать
+руками — конфиг в шлеме:
+
+```sh
+cat > config <<EOF
+server.desktop=192.168.1.10, 100.64.0.10   # LAN, потом Tailscale
+token.desktop=<вывод headset-workspaces-server token>
+EOF
+adb push config /sdcard/Android/data/dev.headsetworkspaces.quest/files/config
+```
+
+Прочие ключи (`filter`, `width`, `distance`, `curve`, `economy`, …)
+описаны в `crates/quest/src/config.rs`.
 
 ## Управление в шлеме
 

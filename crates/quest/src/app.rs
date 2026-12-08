@@ -23,11 +23,6 @@ const PRESETS: [(u32, u32, u32); 4] = [
     (2560, 1440, 1333),
 ];
 
-/// Test-pattern surface size when no server is configured; with a server
-/// the size comes from its `Layout`.
-const TEST_WIDTH: u32 = 1920;
-const TEST_HEIGHT: u32 = 1080;
-
 #[unsafe(no_mangle)]
 fn android_main(app: AndroidApp) {
     android_logger::init_once(
@@ -170,48 +165,32 @@ fn run(app: &AndroidApp) -> Res<()> {
     };
     let mut monitors: BTreeMap<MonitorId, Monitor> = BTreeMap::new();
     let mut choice = client_cfg.choice.clone();
-    let mut video = match client_cfg.servers.is_empty() {
-        false => {
-            for s in &client_cfg.servers {
-                info!("server {}: {}", s.name, s.addresses.join(" or "));
-            }
-            let target = Target {
-                server: choice.server,
-                route: choice.route,
-                economy: choice.economy,
-                connect: true,
-            };
-            Some(
-                crate::video::Video::start(
-                    client_cfg.servers.clone(),
-                    client_cfg.economy,
-                    target,
-                    config_dir.clone(),
-                )
-                .map_err(|e| format!("{e:#}"))?,
-            )
-        }
-        true => {
-            info!(
-                "no {}/config: showing the test pattern",
-                config_dir.display()
-            );
-            let info = MonitorInfo {
-                id: MonitorId(0),
-                name: "test".into(),
-                width: TEST_WIDTH,
-                height: TEST_HEIGHT,
-                refresh_mhz: 60_000,
-                scale_milli: 1000,
-                x: 0,
-                y: 0,
-            };
-            let m = Monitor::create(app, &instance, &session, info)?;
-            draw_test_pattern(&m.window)?;
-            monitors.insert(MonitorId(0), m);
-            None
-        }
+    // Even without any server configured: the panel finds and pairs one.
+    for s in &client_cfg.servers {
+        info!("server {}: {}", s.name, s.addresses.join(" or "));
+    }
+    let target = Target {
+        server: choice.server,
+        route: choice.route,
+        economy: choice.economy,
+        connect: true,
     };
+    let mut video = Some(
+        crate::video::Video::start(
+            client_cfg.servers.clone(),
+            client_cfg.economy,
+            target,
+            config_dir.clone(),
+        )
+        .map_err(|e| format!("{e:#}"))?,
+    );
+    // Finding servers on the LAN, pairing by PIN (panel).
+    let mut pairing = crate::pairing::Pairing::default();
+    if client_cfg.servers.is_empty() {
+        info!("no server configured: looking for one");
+        pairing.search();
+        choice.panel_open = true;
+    }
 
     // Passthrough runs underneath the monitors; without it (no permission,
     // old runtime) we just stay in the black void.
@@ -436,8 +415,39 @@ fn run(app: &AndroidApp) -> Res<()> {
                 Default::default(),
             ),
         };
+        // A pairing just finished: keep the server, trust its certificate,
+        // switch to it.
+        if let Some((paired, found)) = pairing.take_paired()
+            && let Some(v) = &video
+        {
+            let server = crate::config::Server {
+                name: paired.name.clone(),
+                addresses: pairing_addresses(&paired, &found),
+                token: paired.token.clone(),
+                paired: true,
+            };
+            info!(
+                "paired with {}: {}",
+                server.name,
+                server.addresses.join(", ")
+            );
+            let index = v.add_server(server, paired.fingerprint);
+            let target = Target {
+                server: index,
+                route: None,
+                connect: true,
+                ..v.target()
+            };
+            v.set_target(target);
+            choice.server = index;
+            choice.route = None;
+            save_choice(&config_dir, video.as_ref(), &choice);
+            let _ = controls.buzz(&session);
+        }
+        let servers_now = video.as_ref().map_or_else(Vec::new, |v| v.servers());
         let model = ctl_panel::Model {
-            servers: video.as_ref().map_or(&[][..], |v| v.servers()),
+            servers: &servers_now,
+            pairing: pairing.view(),
             target: &target,
             status: &status,
             monitors: monitors.values().map(|m| &m.info).collect(),
@@ -509,6 +519,10 @@ fn run(app: &AndroidApp) -> Res<()> {
                 }
                 Action::SetPassthrough(on) => toggle_passthrough |= on != mixed_reality,
                 Action::Recenter => recenter = true,
+                Action::Discover => pairing.search(),
+                Action::PairWith(found) => pairing.pair(found),
+                Action::SubmitPin(pin) => pairing.submit_pin(pin),
+                Action::ClosePairing => pairing.cancel(),
                 Action::TrustNewCertificate => {
                     if let Some(v) = &video {
                         v.trust_new_certificate();
@@ -815,14 +829,40 @@ fn run(app: &AndroidApp) -> Res<()> {
     Ok(())
 }
 
+/// A paired server's routes: the address it answered discovery on first,
+/// then its Tailscale addresses (for outside home), then the rest.
+fn pairing_addresses(
+    paired: &headset_workspaces_transport::pair::Paired,
+    found: &headset_workspaces_transport::pair::Found,
+) -> Vec<String> {
+    let port = found.addr.port();
+    let with_port = |ip: &str| {
+        if port == headset_workspaces_protocol::DEFAULT_PORT {
+            ip.to_owned()
+        } else {
+            format!("{ip}:{port}")
+        }
+    };
+    let first = found.addr.ip().to_string();
+    let mut rest: Vec<&String> = paired.addresses.iter().filter(|a| **a != first).collect();
+    let tailscale = |a: &str| {
+        a.parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| crate::config::route_kind(ip) == crate::config::RouteKind::Tailscale)
+    };
+    rest.sort_by_key(|a| !tailscale(a)); // Tailscale first among the rest
+    std::iter::once(with_port(&first))
+        .chain(rest.into_iter().map(|a| with_port(a)))
+        .collect()
+}
+
 /// Remembers the panel's choice across restarts (errors only logged).
 fn save_choice(
     dir: &std::path::Path,
     video: Option<&crate::video::Video>,
     choice: &crate::config::Choice,
 ) {
-    let servers = video.map_or(&[][..], |v| v.servers());
-    if let Err(e) = crate::config::save_choice(dir, servers, choice) {
+    let servers = video.map_or_else(Vec::new, |v| v.servers());
+    if let Err(e) = crate::config::save_choice(dir, &servers, choice) {
         warn!("saving panel choice: {e:#}");
     }
 }
@@ -957,60 +997,4 @@ fn jni_env(app: &AndroidApp) -> Res<*mut jni_sys::JNIEnv> {
         }
     }
     Ok(env as *mut jni_sys::JNIEnv)
-}
-
-/// Colour bars, a 1-px checkerboard (sharpness) and a frame (edges), drawn
-/// with the CPU straight into the swapchain's Surface.
-fn draw_test_pattern(window: &ndk::native_window::NativeWindow) -> Res<()> {
-    use ndk::hardware_buffer_format::HardwareBufferFormat;
-    window
-        .set_buffers_geometry(
-            TEST_WIDTH as i32,
-            TEST_HEIGHT as i32,
-            Some(HardwareBufferFormat::R8G8B8A8_UNORM),
-        )
-        .map_err(err("set_buffers_geometry"))?;
-    let mut buf = window.lock(None).map_err(err("ANativeWindow_lock"))?;
-    let (w, h, stride) = (buf.width(), buf.height(), buf.stride());
-    let px = unsafe { std::slice::from_raw_parts_mut(buf.bits() as *mut [u8; 4], stride * h) };
-    const BARS: [[u8; 3]; 8] = [
-        [255, 255, 255],
-        [255, 255, 0],
-        [0, 255, 255],
-        [0, 255, 0],
-        [255, 0, 255],
-        [255, 0, 0],
-        [0, 0, 255],
-        [32, 32, 32],
-    ];
-    for y in 0..h {
-        for x in 0..w {
-            let rgb = if x < 8 || y < 8 || x >= w - 8 || y >= h - 8 {
-                [255, 128, 0] // frame: are the edges all visible?
-            } else if y < h / 2 {
-                BARS[x * BARS.len() / w]
-            } else if x < w / 2 {
-                // 1-px checkerboard: grey mush = blurry, crisp = sharp
-                if (x + y) % 2 == 0 {
-                    [255, 255, 255]
-                } else {
-                    [0, 0, 0]
-                }
-            } else {
-                // 4-px checkerboard for comparison
-                if (x / 4 + y / 4) % 2 == 0 {
-                    [255, 255, 255]
-                } else {
-                    [0, 0, 0]
-                }
-            };
-            px[y * stride + x] = [rgb[0], rgb[1], rgb[2], 255];
-        }
-    }
-    drop(buf); // unlock and post
-    if w != TEST_WIDTH as usize || h != TEST_HEIGHT as usize {
-        warn!("surface buffer is {w}x{h}, expected {TEST_WIDTH}x{TEST_HEIGHT}");
-    }
-    info!("test pattern posted");
-    Ok(())
 }

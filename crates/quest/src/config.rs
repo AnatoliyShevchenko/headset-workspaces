@@ -21,6 +21,9 @@
 //! economy_fps=30              # economy refresh ceiling
 //! ```
 //!
+//! Servers paired on the panel (PIN) are kept in `paired`, their
+//! certificates in `pins`.
+//!
 //! Choices made on the control panel (server, route, economy, mixed
 //! reality, monitor size, curve and distance) are kept in `panel` next to it and win over the config.
 
@@ -42,6 +45,8 @@ pub struct Server {
     /// Tailscale).
     pub addresses: Vec<String>,
     pub token: String,
+    /// Added by pairing on the panel (kept in `paired`), not in `config`.
+    pub paired: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -256,7 +261,40 @@ impl Config {
                 name,
                 addresses: list,
                 token,
+                paired: false,
             });
+        }
+        // Servers paired on the panel (same syntax as the config); they
+        // replace a config entry of the same name.
+        let paired = read_lines(&dir.join("paired")).unwrap_or_default();
+        let get = |key: &str| {
+            paired
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.clone())
+        };
+        for (k, v) in &paired {
+            let Some(name) = k.strip_prefix("server.") else {
+                continue;
+            };
+            let Some(token) = get(&format!("token.{name}")) else {
+                continue;
+            };
+            let addresses: Vec<String> = v
+                .split(',')
+                .map(|a| a.trim().to_owned())
+                .filter(|a| !a.is_empty())
+                .collect();
+            let s = Server {
+                name: name.to_owned(),
+                addresses,
+                token,
+                paired: true,
+            };
+            match servers.iter_mut().find(|x| x.name == name) {
+                Some(x) => *x = s,
+                None => servers.push(s),
+            }
         }
 
         let mut choice = Choice {
@@ -307,6 +345,19 @@ impl Config {
             gap_deg,
         })
     }
+}
+
+/// Writes the servers paired on the panel to `paired` (the token in it,
+/// like the config: private app storage).
+pub fn save_paired(dir: &Path, servers: &[Server]) -> Result<()> {
+    let mut text = String::from("# servers paired on the panel\n");
+    for s in servers.iter().filter(|s| s.paired) {
+        text += &format!("server.{}={}\n", s.name, s.addresses.join(", "));
+        text += &format!("token.{}={}\n", s.name, s.token);
+    }
+    let tmp = dir.join("paired.tmp");
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, dir.join("paired")).context("write paired")
 }
 
 /// Server certificate fingerprints pinned on first connect, by server

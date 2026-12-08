@@ -9,15 +9,39 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 pub mod video;
 
 /// Bumped on every incompatible change; checked in the handshake.
-pub const PROTOCOL_VERSION: u32 = 13;
+pub const PROTOCOL_VERSION: u32 = 14;
 
 /// QUIC ALPN identifier.
 /// Carries the protocol version, so a mismatched peer fails the TLS
 /// handshake instead of misparsing messages (keep in sync, see test).
-pub const ALPN: &[u8] = b"headset-workspaces/13";
+pub const ALPN: &[u8] = b"headset-workspaces/14";
 
 /// Default server UDP port.
 pub const DEFAULT_PORT: u16 = 47800;
+
+/// UDP port where servers answer discovery probes (plain datagrams: the
+/// QUIC socket doesn't hand foreign packets out).
+pub const DISCOVERY_PORT: u16 = 47801;
+
+/// Discovery datagrams (postcard), outside QUIC: the client broadcasts a
+/// `Probe` on the LAN, every server answers with an `Announce`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Discovery {
+    Probe {
+        /// Echoed back, to match answers to this search.
+        nonce: u64,
+    },
+    Announce {
+        nonce: u64,
+        protocol_version: u32,
+        /// Host name, e.g. `desktop`.
+        name: String,
+        /// QUIC port.
+        port: u16,
+        /// SHA-256 of the server certificate (checked when connecting).
+        fingerprint: [u8; 32],
+    },
+}
 
 /// Server-side identifier of a VR monitor slot (`VR-1` … `VR-N`, TZ §4.2.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -89,6 +113,36 @@ pub enum Control {
     Welcome {
         protocol_version: u32,
         server_time: Timestamp,
+    },
+
+    /// Client → server, instead of `Hello`: pair this device. The server
+    /// shows a PIN (and the certificate code) on the desktop and answers
+    /// `PairChallenge`; the client sends `PairPin`; on success `Paired`,
+    /// otherwise `Reject`. The connection then ends; the client connects
+    /// again with its new token.
+    Pair {
+        protocol_version: u32,
+        /// Shown on the desktop and kept with the token, e.g. `Quest 3`.
+        device: String,
+    },
+    /// Server → client: a PIN is on the desktop screen now.
+    PairChallenge {
+        /// Attempts allowed.
+        attempts: u8,
+    },
+    PairPin {
+        pin: String,
+    },
+    /// Server → client: this device's own token, and how to reach the
+    /// server (all its addresses: LAN, Tailscale…).
+    Paired {
+        name: String,
+        token: String,
+        addresses: Vec<String>,
+    },
+    /// Server → client: wrong PIN, `attempts` left.
+    PairRetry {
+        attempts: u8,
     },
     /// Sent instead of `Welcome` when the handshake fails.
     Reject {
