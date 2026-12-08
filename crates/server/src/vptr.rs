@@ -26,6 +26,8 @@ const BTN_MIDDLE: u32 = 0x112;
 pub enum Cmd {
     /// Output name, position 0…1.
     Move(String, f32, f32),
+    /// Relative motion, pixels (a mouse on the headset).
+    Relative(f32, f32),
     Button(MouseButton, bool),
     /// Pixels, positive = down.
     Scroll(f32),
@@ -147,6 +149,7 @@ fn run(rx: Receiver<Cmd>, ready: &Sender<Result<()>>) -> Result<()> {
     // One pointer per output; the last one moved gets buttons and wheel.
     let mut pointers: HashMap<String, ZwlrVirtualPointerV1> = HashMap::new();
     let mut current: Option<ZwlrVirtualPointerV1> = None;
+    let mut free: Option<ZwlrVirtualPointerV1> = None;
     for cmd in rx {
         match cmd {
             Cmd::Move(output, x, y) => {
@@ -169,6 +172,14 @@ fn run(rx: Receiver<Cmd>, ready: &Sender<Result<()>>) -> Result<()> {
                 let ux = (x.clamp(0.0, 1.0) * EXTENT as f32) as u32;
                 let uy = (y.clamp(0.0, 1.0) * EXTENT as f32) as u32;
                 p.motion_absolute(now(), ux, uy, EXTENT, EXTENT);
+                p.frame();
+                current = Some(p.clone());
+            }
+            Cmd::Relative(dx, dy) => {
+                // One pointer not bound to an output: moves across all.
+                let p = free
+                    .get_or_insert_with(|| manager.create_virtual_pointer(Some(&seat), &qh, ()));
+                p.motion(now(), dx as f64, dy as f64);
                 p.frame();
                 current = Some(p.clone());
             }
@@ -200,7 +211,7 @@ fn run(rx: Receiver<Cmd>, ready: &Sender<Result<()>>) -> Result<()> {
         }
         conn.flush()?;
     }
-    for p in pointers.into_values() {
+    for p in pointers.into_values().chain(free) {
         p.destroy();
     }
     queue.roundtrip(&mut state)?;

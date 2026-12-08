@@ -184,6 +184,8 @@ fn run(app: &AndroidApp) -> Res<()> {
         )
         .map_err(|e| format!("{e:#}"))?,
     );
+    // A Bluetooth keyboard / mouse on the headset.
+    let mut peripherals = crate::peripherals::Peripherals::default();
     // Finding servers on the LAN, pairing by PIN (panel).
     let mut pairing = crate::pairing::Pairing::default();
     if client_cfg.servers.is_empty() {
@@ -284,7 +286,24 @@ fn run(app: &AndroidApp) -> Res<()> {
         // us: hand them all back to the system, which then changes the
         // volume. Unread, they freeze the app ("not responding").
         if let Ok(mut events) = app.input_events_iter() {
-            while events.next(|_| InputStatus::Unhandled) {}
+            // A keyboard / mouse on the headset goes to the desktop; the
+            // rest (volume buttons…) back to the system.
+            while events.next(|e| match peripherals.translate(e) {
+                Some(out) => {
+                    if let Some(v) = &video {
+                        for o in out {
+                            match o {
+                                crate::peripherals::Out::Key { code, pressed } => {
+                                    v.send_key(code, pressed)
+                                }
+                                crate::peripherals::Out::Pointer(ev) => v.send_pointer(ev),
+                            }
+                        }
+                    }
+                    InputStatus::Handled
+                }
+                None => InputStatus::Unhandled,
+            }) {}
         }
 
         while let Some(ev) = instance
@@ -607,7 +626,9 @@ fn run(app: &AndroidApp) -> Res<()> {
             && let Ok(env) = jni_env(app)
         {
             focus_wish = None;
-            if active && !k.is_shown() {
+            if active && !k.is_shown() && k.has_physical_keyboard(env) {
+                debug!("text field focused, but a physical keyboard is connected");
+            } else if active && !k.is_shown() {
                 info!("text field focused: showing the keyboard");
                 k.set_shown(app, env, true);
                 auto_shown = true;
@@ -615,6 +636,14 @@ fn run(app: &AndroidApp) -> Res<()> {
                 info!("text field left: hiding the keyboard");
                 k.set_shown(app, env, false);
                 auto_shown = false;
+            }
+        }
+        // Physical keys that went to the text field (Gboard open).
+        if let Some(k) = &keyboard
+            && let Some(v) = &video
+        {
+            for (code, pressed) in k.poll_keys() {
+                v.send_key(code, pressed);
             }
         }
         if let Some(k) = keyboard.as_mut() {

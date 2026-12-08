@@ -7,6 +7,7 @@ mod discovery;
 mod encode;
 mod im;
 mod keepalive;
+mod keyboard;
 mod mic;
 mod pairing;
 mod physical;

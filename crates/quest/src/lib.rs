@@ -16,6 +16,8 @@ mod pairing;
 #[cfg(target_os = "android")]
 mod panel;
 #[cfg(target_os = "android")]
+mod peripherals;
+#[cfg(target_os = "android")]
 mod raymouse;
 #[cfg(target_os = "android")]
 mod speaker;

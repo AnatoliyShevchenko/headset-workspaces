@@ -353,6 +353,8 @@ async fn stream(
     let mut sound: Option<crate::sound::VirtualOutput> = None;
     // Typing from the headset keyboard (created on first use).
     let mut keyboard: Option<crate::vkbd::VirtualKeyboard> = None;
+    // A physical keyboard on the headset (created on first key).
+    let mut physical_keyboard: Option<crate::keyboard::PhysicalKeyboard> = None;
     // The controller ray as a mouse (created on first use).
     let mut pointer: Option<crate::vptr::VirtualPointer> = None;
     // Text field focus on the desktop → the headset shows its keyboard.
@@ -425,9 +427,21 @@ async fn stream(
                                     p.send(Cmd::Move(output, x, y));
                                 }
                             }
+                            PointerEvent::Relative { dx, dy } => p.send(Cmd::Relative(dx, dy)),
                             PointerEvent::Button { button, pressed } => p.send(Cmd::Button(button, pressed)),
                             PointerEvent::Scroll { pixels } => p.send(Cmd::Scroll(pixels)),
                         }
+                    }
+                }
+                Some(Control::Key { code, pressed }) => {
+                    if physical_keyboard.is_none() {
+                        match tokio::task::block_in_place(crate::keyboard::PhysicalKeyboard::start) {
+                            Ok(k) => physical_keyboard = Some(k),
+                            Err(e) => tracing::warn!("keyboard: {e:#}"),
+                        }
+                    }
+                    if let Some(k) = &physical_keyboard {
+                        k.key(code, pressed);
                     }
                 }
                 Some(Control::Text(ops)) => {

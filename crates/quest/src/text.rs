@@ -62,7 +62,23 @@ extern "system" fn on_edit(
     }
 }
 
+/// Physical keyboard keys taken from Gboard's way (see `TextInput.java`).
+static KEYS: Mutex<Option<Sender<(u32, bool)>>> = Mutex::new(None);
+
+extern "system" fn on_key(
+    _env: *mut jni_sys::JNIEnv,
+    _class: jni_sys::jclass,
+    scan: jni_sys::jint,
+    pressed: jni_sys::jboolean,
+) {
+    if let Some(tx) = KEYS.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        let _ = tx.send((scan as u32, pressed != 0));
+    }
+}
+
 pub struct Keyboard {
+    /// Physical keys that reached the text field (Gboard open).
+    keys: Receiver<(u32, bool)>,
     class: jni_sys::jclass,
     edits: Receiver<Edit>,
     typist: Typist,
@@ -85,12 +101,44 @@ impl Keyboard {
         };
         let (tx, edits) = channel();
         *EDITS.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+        let (key_tx, keys) = channel();
+        *KEYS.lock().unwrap_or_else(|e| e.into_inner()) = Some(key_tx);
         Ok(Self {
+            keys,
             class,
             edits,
             typist: Typist::default(),
             shown: false,
         })
+    }
+
+    /// Physical keyboard keys taken before Gboard since the last call.
+    pub fn poll_keys(&self) -> Vec<(u32, bool)> {
+        self.keys.try_iter().collect()
+    }
+
+    /// A physical keyboard is connected (then the system keyboard doesn't
+    /// open by itself).
+    pub fn has_physical_keyboard(&self, env: *mut jni_sys::JNIEnv) -> bool {
+        unsafe {
+            let f = &**env;
+            let m = (f.GetStaticMethodID.unwrap())(
+                env,
+                self.class,
+                c"hasPhysicalKeyboard".as_ptr(),
+                c"()Z".as_ptr(),
+            );
+            if m.is_null() {
+                (f.ExceptionClear.unwrap())(env);
+                return false;
+            }
+            let r = (f.CallStaticBooleanMethodA.unwrap())(env, self.class, m, std::ptr::null());
+            if (f.ExceptionCheck.unwrap())(env) != 0 {
+                (f.ExceptionClear.unwrap())(env);
+                return false;
+            }
+            r != 0
+        }
     }
 
     pub fn is_shown(&self) -> bool {
@@ -167,12 +215,19 @@ unsafe fn load_class(app: &AndroidApp, env: *mut jni_sys::JNIEnv) -> Res<jni_sys
             (f.ExceptionClear.unwrap())(env);
             return Err("TextInput class not found (classes.dex missing?)".into());
         }
-        let methods = [jni_sys::JNINativeMethod {
-            name: c"onEdit".as_ptr() as *mut _,
-            signature: c"(ILjava/lang/String;I)V".as_ptr() as *mut _,
-            fnPtr: on_edit as *mut std::ffi::c_void,
-        }];
-        if (f.RegisterNatives.unwrap())(env, class, methods.as_ptr(), 1) != 0 {
+        let methods = [
+            jni_sys::JNINativeMethod {
+                name: c"onEdit".as_ptr() as *mut _,
+                signature: c"(ILjava/lang/String;I)V".as_ptr() as *mut _,
+                fnPtr: on_edit as *mut std::ffi::c_void,
+            },
+            jni_sys::JNINativeMethod {
+                name: c"onKey".as_ptr() as *mut _,
+                signature: c"(IZ)V".as_ptr() as *mut _,
+                fnPtr: on_key as *mut std::ffi::c_void,
+            },
+        ];
+        if (f.RegisterNatives.unwrap())(env, class, methods.as_ptr(), 2) != 0 {
             (f.ExceptionClear.unwrap())(env);
             return Err("RegisterNatives(TextInput.onEdit) failed".into());
         }

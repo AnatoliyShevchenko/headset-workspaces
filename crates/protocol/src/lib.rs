@@ -9,12 +9,12 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 pub mod video;
 
 /// Bumped on every incompatible change; checked in the handshake.
-pub const PROTOCOL_VERSION: u32 = 14;
+pub const PROTOCOL_VERSION: u32 = 15;
 
 /// QUIC ALPN identifier.
 /// Carries the protocol version, so a mismatched peer fails the TLS
 /// handshake instead of misparsing messages (keep in sync, see test).
-pub const ALPN: &[u8] = b"headset-workspaces/14";
+pub const ALPN: &[u8] = b"headset-workspaces/15";
 
 /// Default server UDP port.
 pub const DEFAULT_PORT: u16 = 47800;
@@ -207,8 +207,14 @@ pub enum Control {
     /// Client → server: text typed on the headset's system keyboard, to be
     /// typed into the focused window (layout-independent).
     Text(Vec<TextOp>),
-    /// Client → server: the controller ray as a mouse.
+    /// Client → server: the controller ray, or a mouse on the headset.
     Pointer(PointerEvent),
+    /// Client → server: a key of a physical keyboard on the headset,
+    /// Linux key code (`KEY_*`, as `getevent` / evdev).
+    Key {
+        code: u32,
+        pressed: bool,
+    },
     /// Server → client: the video bitrate ceiling per monitor now in
     /// force (adapted to the link from `Media::Stats`).
     RateLimit {
@@ -251,6 +257,11 @@ pub enum PointerEvent {
         monitor: MonitorId,
         x: f32,
         y: f32,
+    },
+    /// Relative motion (a mouse on the headset), pixels.
+    Relative {
+        dx: f32,
+        dy: f32,
     },
     Button {
         button: MouseButton,

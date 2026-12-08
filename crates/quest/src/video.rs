@@ -306,6 +306,11 @@ impl Video {
         let _ = self.commands.send(Control::Mic { on });
     }
 
+    /// A key of a keyboard on the headset (Linux key code).
+    pub fn send_key(&self, code: u32, pressed: bool) {
+        let _ = self.commands.send(Control::Key { code, pressed });
+    }
+
     /// The controller ray as a mouse.
     pub fn send_pointer(&self, ev: headset_workspaces_protocol::PointerEvent) {
         let _ = self.commands.send(Control::Pointer(ev));

@@ -3,6 +3,7 @@ package dev.headsetworkspaces.quest;
 import android.app.Activity;
 import android.content.Context;
 import android.text.InputType;
+import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
@@ -25,6 +26,48 @@ public final class TextInput extends View {
 
     /** Implemented in Rust (registered at runtime). */
     static native void onEdit(int kind, String text, int arg);
+
+    /** A key of a physical keyboard (Linux scan code), in Rust too. */
+    static native void onKey(int scanCode, boolean pressed);
+
+    /** A physical (not virtual) alphabetic keyboard is connected. */
+    public static boolean hasPhysicalKeyboard() {
+        for (int id : InputDevice.getDeviceIds()) {
+            InputDevice d = InputDevice.getDevice(id);
+            if (d != null
+                    && !d.isVirtual()
+                    && (d.getSources() & InputDevice.SOURCE_KEYBOARD) == InputDevice.SOURCE_KEYBOARD
+                    && d.getKeyboardType() == InputDevice.KEYBOARD_TYPE_ALPHABETIC) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * While this field has focus, the system keyboard (Gboard) gets the
+     * physical keyboard's keys first and turns them into its own text (its
+     * own layout, Ctrl+Space). Take them before it: they go to the desktop
+     * as keys, where the desktop's layout applies.
+     */
+    @Override
+    public boolean dispatchKeyEventPreIme(KeyEvent e) {
+        InputDevice d = e.getDevice();
+        int code = e.getKeyCode();
+        boolean headsetButton = code == KeyEvent.KEYCODE_VOLUME_UP
+                || code == KeyEvent.KEYCODE_VOLUME_DOWN
+                || code == KeyEvent.KEYCODE_VOLUME_MUTE
+                || code == KeyEvent.KEYCODE_POWER;
+        if (d == null || d.isVirtual() || headsetButton || e.getScanCode() <= 0) {
+            return super.dispatchKeyEventPreIme(e);
+        }
+        if (e.getAction() == KeyEvent.ACTION_DOWN && e.getRepeatCount() == 0) {
+            onKey(e.getScanCode(), true);
+        } else if (e.getAction() == KeyEvent.ACTION_UP) {
+            onKey(e.getScanCode(), false);
+        }
+        return true;
+    }
 
     private static TextInput view;
 

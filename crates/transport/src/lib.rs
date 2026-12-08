@@ -597,9 +597,9 @@ mod tests {
         let server = Server::bind("127.0.0.1:0".parse().unwrap(), &id).unwrap();
         let addr = server.local_addr().unwrap();
         tokio::spawn(async move {
-            loop {
-                let _ = server.accept().await;
-            }
+            // accept() fails only once the endpoint is closed: stop then
+            // (ignoring it spun at 100 % CPU after the test, forever).
+            while server.accept().await.is_ok() {}
         });
 
         // first use: anything goes, and we learn the fingerprint
