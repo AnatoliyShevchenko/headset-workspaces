@@ -3,7 +3,13 @@
 # No Gradle: cargo-ndk → javac + d8 (one small Java class) → aapt2 link →
 # add .so files and classes.dex → zipalign → apksigner.
 #
-#   crates/quest/build-apk.sh [--debug] [--install] [--run]
+#   crates/quest/build-apk.sh [--debug] [--strip] [--install] [--run]
+#   crates/quest/build-apk.sh --strip --release-key FILE [--reinstall] …
+#   --strip: no debug info in the library (release artifacts: ~10x smaller)
+#   --release-key FILE: sign with this keystore (alias headset-workspaces;
+#       apksigner asks for its password) instead of the debug key
+#   --reinstall: uninstall first (needed when the installed app is signed
+#       with another key); the headset's settings are backed up and restored
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -18,11 +24,15 @@ PACKAGE=dev.headsetworkspaces.quest
 LOADER_VER=1.1.65
 LOADER_SHA1=b81c1049f63302428fbf473d1b310de51c32b969
 
-PROFILE=release; INSTALL=0; RUN=0
-for a in "$@"; do
+PROFILE=release; INSTALL=0; RUN=0; STRIP=0; REINSTALL=0; RELEASE_KEY=
+while (( $# )); do
+  a="$1"; shift
   case "$a" in
+    --release-key) RELEASE_KEY="${1:?--release-key FILE}"; shift ;;
+    --reinstall) INSTALL=1; REINSTALL=1 ;;
     --debug) PROFILE=debug ;;
     --install) INSTALL=1 ;;
+    --strip) STRIP=1 ;;
     --run) INSTALL=1; RUN=1 ;;
     *) echo "unknown option $a" >&2; exit 2 ;;
   esac
@@ -50,6 +60,10 @@ stage="$OUT/stage"
 rm -rf "$stage" && mkdir -p "$stage/lib/arm64-v8a"
 cp "$ROOT/target/aarch64-linux-android/$PROFILE/libheadset_workspaces_quest.so" "$stage/lib/arm64-v8a/"
 cp "$loader" "$stage/lib/arm64-v8a/"
+if (( STRIP )); then
+  "$ANDROID_NDK_HOME"/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip --strip-debug \
+    "$stage/lib/arm64-v8a/libheadset_workspaces_quest.so"
+fi
 
 # Java: the text field for the system keyboard (TextInput.java).
 classes="$OUT/classes"
@@ -71,7 +85,14 @@ if [[ ! -f "$keystore" ]]; then
     -dname "CN=Android Debug,O=Android,C=US" >/dev/null
 fi
 apk="$OUT/headset-workspaces-quest.apk"
-"$BT/apksigner" sign --ks "$keystore" --ks-pass pass:android --out "$apk" "$OUT/aligned.apk"
+if [[ -n "$RELEASE_KEY" ]]; then
+  # Prompts for the keystore password on the terminal.
+  "$BT/apksigner" sign --ks "$RELEASE_KEY" --ks-key-alias headset-workspaces \
+    --out "$apk" "$OUT/aligned.apk"
+  echo "signed with $RELEASE_KEY: $("$BT/apksigner" verify --print-certs "$apk" | grep -m1 'SHA-256')"
+else
+  "$BT/apksigner" sign --ks "$keystore" --ks-pass pass:android --out "$apk" "$OUT/aligned.apk"
+fi
 echo "built $apk ($(du -h "$apk" | cut -f1))"
 
 if (( INSTALL )); then
@@ -87,6 +108,10 @@ if (( INSTALL )); then
   # Not incremental: the whole APK is on the headset before "Success"
   # (incremental installs keep streaming afterwards; suspected in a case
   # where the app was removed with its files).
+  if (( REINSTALL )); then
+    # Settings were just backed up above; the uninstall deletes them.
+    adb uninstall "$PACKAGE" || true
+  fi
   adb install -r --no-incremental "$apk"
   for f in config panel pins paired; do
     if [[ -f "$backup/$f" ]] && ! adb shell test -f "$files/$f"; then
