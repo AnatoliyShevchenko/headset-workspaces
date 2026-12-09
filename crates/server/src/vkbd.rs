@@ -113,6 +113,8 @@ fn presses(ops: &[TextOp]) -> Vec<String> {
             }
             TextOp::Delete(n) => out.extend(std::iter::repeat_n("Delete".to_owned(), *n as usize)),
             TextOp::Key(k) => out.push(keysym_of_key(*k).to_owned()),
+            // Resolved into key presses by `textroute` before they get here.
+            TextOp::Preedit(_) | TextOp::Commit(_) | TextOp::Erase(_) => {}
         }
     }
     out

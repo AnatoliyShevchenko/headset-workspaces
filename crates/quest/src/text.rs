@@ -3,8 +3,8 @@
 //! and calls `onEdit` here; [`Typist`] turns them into [`TextOp`]s.
 //!
 //! Keyboards compose words before committing them (the underlined word,
-//! suggestions, voice input): the composing text is typed on the desktop
-//! right away and corrected as it changes, so nothing waits for a space.
+//! suggestions, voice input): the composing text goes to the server as a
+//! preedit right away, so nothing waits for a space.
 
 use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -17,11 +17,11 @@ type Res<T> = Result<T, String>;
 /// One edit from the Java side.
 #[derive(Debug)]
 enum Edit {
-    Commit(String),
-    Composing(String),
-    Finish,
-    /// Characters before (> 0) / after (< 0) the cursor.
-    Delete(i32),
+    /// The field's copy after an edit: text before the cursor, and where
+    /// (UTF-16 index) its composing part starts, -1 if none.
+    Snapshot(String, i32),
+    /// The copy was shortened (old text dropped): same text, new base.
+    Rebase(String),
     /// Android key code.
     Key(i32),
 }
@@ -50,11 +50,9 @@ extern "system" fn on_edit(
         s
     };
     let edit = match kind {
-        0 => Edit::Commit(text),
-        1 => Edit::Composing(text),
-        2 => Edit::Finish,
-        3 => Edit::Delete(arg),
         4 => Edit::Key(arg),
+        5 => Edit::Snapshot(text, arg),
+        6 => Edit::Rebase(text),
         _ => return,
     };
     if let Some(tx) = EDITS.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
@@ -82,6 +80,8 @@ pub struct Keyboard {
     class: jni_sys::jclass,
     edits: Receiver<Edit>,
     typist: Typist,
+    /// Ops made outside `poll` (keyboard hidden mid-word).
+    pending: Vec<TextOp>,
     shown: bool,
 }
 
@@ -108,6 +108,7 @@ impl Keyboard {
             class,
             edits,
             typist: Typist::default(),
+            pending: Vec::new(),
             shown: false,
         })
     }
@@ -115,30 +116,6 @@ impl Keyboard {
     /// Physical keyboard keys taken before Gboard since the last call.
     pub fn poll_keys(&self) -> Vec<(u32, bool)> {
         self.keys.try_iter().collect()
-    }
-
-    /// A physical keyboard is connected (then the system keyboard doesn't
-    /// open by itself).
-    pub fn has_physical_keyboard(&self, env: *mut jni_sys::JNIEnv) -> bool {
-        unsafe {
-            let f = &**env;
-            let m = (f.GetStaticMethodID.unwrap())(
-                env,
-                self.class,
-                c"hasPhysicalKeyboard".as_ptr(),
-                c"()Z".as_ptr(),
-            );
-            if m.is_null() {
-                (f.ExceptionClear.unwrap())(env);
-                return false;
-            }
-            let r = (f.CallStaticBooleanMethodA.unwrap())(env, self.class, m, std::ptr::null());
-            if (f.ExceptionCheck.unwrap())(env) != 0 {
-                (f.ExceptionClear.unwrap())(env);
-                return false;
-            }
-            r != 0
-        }
     }
 
     pub fn is_shown(&self) -> bool {
@@ -171,12 +148,15 @@ impl Keyboard {
             }
         }
         self.shown = show;
+        // A word still being composed stays on the desktop as it is.
+        self.typist.settle(&mut self.pending);
+        // The field starts with an empty copy again (restartInput).
         self.typist = Typist::default();
     }
 
     /// What to type on the desktop since the last call.
     pub fn poll(&mut self) -> Vec<TextOp> {
-        let mut ops = Vec::new();
+        let mut ops = std::mem::take(&mut self.pending);
         for e in self.edits.try_iter() {
             log::debug!("keyboard edit {e:?}");
             self.typist.apply(e, &mut ops);
@@ -237,56 +217,95 @@ unsafe fn load_class(app: &AndroidApp, env: *mut jni_sys::JNIEnv) -> Res<jni_sys
 
 /// Mirrors the keyboard's edits on the desktop. `composing` is what of the
 /// current word has been typed there already.
+/// Edits → ops: each snapshot of the field's copy is compared with the
+/// last one. The committed part's difference is erased and typed on the
+/// desktop; the composing part goes as a preedit (the server shows it in
+/// the app's field or types it, see its `textroute`).
 #[derive(Default)]
 struct Typist {
+    /// Committed text before the cursor, as the desktop has it.
+    committed: String,
+    /// The composing word, as last sent.
     composing: String,
 }
 
 impl Typist {
     fn apply(&mut self, e: Edit, ops: &mut Vec<TextOp>) {
         match e {
-            Edit::Composing(t) => self.replace(&t, ops),
-            Edit::Commit(t) => {
-                self.replace(&t, ops);
+            Edit::Snapshot(text, start) => {
+                let (committed, composing) = split_utf16(&text, start);
+                self.update(committed, composing, ops);
+            }
+            Edit::Rebase(text) => {
+                self.committed = text;
                 self.composing.clear();
             }
-            Edit::Finish => self.composing.clear(),
-            Edit::Delete(n) if n > 0 => {
-                self.composing.clear();
-                ops.push(TextOp::Backspace(n as u32));
-            }
-            Edit::Delete(n) => ops.push(TextOp::Delete(n.unsigned_abs())),
             Edit::Key(code) => {
-                self.composing.clear();
+                self.settle(ops);
                 if let Some(op) = key_op(code) {
                     ops.push(op);
+                }
+                if code == 66 {
+                    self.committed.clear(); // the copy starts over too
                 }
             }
         }
     }
 
-    /// Turns the typed `composing` into `new` with as little as possible:
-    /// keep the common prefix, erase the rest, type the difference.
-    fn replace(&mut self, new: &str, ops: &mut Vec<TextOp>) {
-        let common = self
-            .composing
-            .chars()
-            .zip(new.chars())
-            .take_while(|(a, b)| a == b)
-            .count();
-        let erase = self.composing.chars().count() - common;
-        if erase > 0 {
-            ops.push(TextOp::Backspace(erase as u32));
+    fn update(&mut self, committed: String, composing: String, ops: &mut Vec<TextOp>) {
+        if committed != self.committed {
+            let common = common_prefix(&self.committed, &committed);
+            let erase = self.committed.chars().count() - common;
+            if erase > 0 {
+                // The preedit sits after the committed text: away first.
+                if !self.composing.is_empty() {
+                    ops.push(TextOp::Preedit(String::new()));
+                    self.composing.clear();
+                }
+                let gone: String = self.committed.chars().skip(common).collect();
+                debug_assert_eq!(gone.chars().count(), erase);
+                ops.push(TextOp::Erase(gone));
+            }
+            let rest: String = committed.chars().skip(common).collect();
+            if !rest.is_empty() {
+                // Replaces the preedit, if any (usually it is the word).
+                ops.push(TextOp::Commit(rest));
+                self.composing.clear();
+            }
+            self.committed = committed;
         }
-        let rest: String = new.chars().skip(common).collect();
-        if !rest.is_empty() {
-            ops.push(TextOp::Type(rest));
+        if composing != self.composing {
+            ops.push(TextOp::Preedit(composing.clone()));
+            self.composing = composing;
         }
-        self.composing = new.to_owned();
+    }
+
+    /// The word being composed stays as it is.
+    fn settle(&mut self, ops: &mut Vec<TextOp>) {
+        if !self.composing.is_empty() {
+            let word = std::mem::take(&mut self.composing);
+            self.committed.push_str(&word);
+            ops.push(TextOp::Commit(word));
+        }
     }
 }
 
-/// Android key codes the keyboard sends as keys.
+/// Splits at a UTF-16 index (Java's); out of range: all committed.
+fn split_utf16(text: &str, start: i32) -> (String, String) {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    match usize::try_from(start) {
+        Ok(i) if i <= units.len() => (
+            String::from_utf16_lossy(&units[..i]),
+            String::from_utf16_lossy(&units[i..]),
+        ),
+        _ => (text.to_owned(), String::new()),
+    }
+}
+
+fn common_prefix(a: &str, b: &str) -> usize {
+    a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count()
+}
+
 fn key_op(code: i32) -> Option<TextOp> {
     Some(match code {
         67 => TextOp::Backspace(1),              // KEYCODE_DEL

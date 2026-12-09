@@ -5,7 +5,6 @@ mod capture;
 mod cleanup;
 mod discovery;
 mod encode;
-mod im;
 mod keepalive;
 mod keyboard;
 mod mic;
@@ -16,6 +15,7 @@ mod rate;
 mod serve;
 mod sound;
 mod state;
+mod textroute;
 mod vkbd;
 mod vptr;
 

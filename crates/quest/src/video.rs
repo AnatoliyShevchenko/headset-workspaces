@@ -143,7 +143,6 @@ impl Video {
             economy,
             pins: Mutex::new(pins),
             dir,
-            text_focus: Arc::default(),
             state: Mutex::new(LinkState {
                 target,
                 generation: 0,
@@ -227,16 +226,6 @@ impl Video {
         let mut st = self.link.lock();
         st.status.cert_changed = None;
         st.generation += 1;
-    }
-
-    /// A text field on the desktop got (true) or lost (false) focus since
-    /// the last call.
-    pub fn take_text_focus(&self) -> Option<bool> {
-        self.link
-            .text_focus
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
     }
 
     pub fn servers(&self) -> Vec<Server> {
@@ -582,7 +571,6 @@ fn network_loop(
                 },
                 stats: Some(link.stats.clone()),
                 pin: pin.clone(),
-                text_focus: Some(link.text_focus.clone()),
             };
             let on_layout = |monitors: &[MonitorInfo]| {
                 // The first Layout comes right after the handshake.
@@ -755,8 +743,6 @@ struct Link {
     /// Trusted server certificates by server name; where they are saved.
     pins: Mutex<crate::config::Pins>,
     dir: std::path::PathBuf,
-    /// Latest text focus report from the server, taken by the app.
-    text_focus: Arc<Mutex<Option<bool>>>,
     state: Mutex<LinkState>,
     stats: Arc<Mutex<LinkStats>>,
 }

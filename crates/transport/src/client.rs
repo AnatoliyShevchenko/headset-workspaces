@@ -34,9 +34,6 @@ pub struct ClientConfig {
     pub capabilities: Capabilities,
     /// The server certificate to expect (pinned on first use).
     pub pin: crate::Pin,
-    /// Latest "a text field on the desktop has focus" from the server, for
-    /// the app to take (`Control::TextFocus`).
-    pub text_focus: Option<Arc<Mutex<Option<bool>>>>,
     /// Where to publish the link stats (e.g. for an in-headset overlay),
     /// updated every couple of seconds.
     pub stats: Option<Arc<Mutex<LinkStats>>>,
@@ -156,7 +153,6 @@ pub async fn run_client(
     let (media, mut ctl_tx, mut ctl_rx) = session.split();
     let reliable = cfg.capabilities.reliable_video;
     let shared_stats = cfg.stats.clone();
-    let text_focus = cfg.text_focus.clone();
 
     ctl_tx
         .send(&Control::Hello {
@@ -275,11 +271,6 @@ pub async fn run_client(
             msg = ctl_rx.recv() => match msg? {
                 Some(Control::Pong { client_time, .. }) => {
                     stats.rtt_ms = (now_us() - client_time) as f64 / 1e3;
-                }
-                Some(Control::TextFocus { active }) => {
-                    if let Some(tf) = &text_focus {
-                        *tf.lock().unwrap_or_else(|e| e.into_inner()) = Some(active);
-                    }
                 }
                 Some(Control::RateLimit { kbps }) => {
                     tracing::info!("server bitrate limit {kbps} kbps");

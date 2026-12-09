@@ -20,6 +20,11 @@ use headset_workspaces_protocol::{MonitorId, MonitorInfo};
 use openxr as xr;
 
 use crate::arc::Anchor;
+
+/// How far back the press position is taken from (the trigger's jerk).
+const PRESS_LOOKBACK: std::time::Duration = std::time::Duration::from_millis(80);
+/// How far (points) the ray may wander during a press and still click.
+const PRESS_SLOP: f32 = 24.0;
 use crate::config::{EconomyMode, RouteKind, Server, route_kind};
 use crate::controls::{Pointer, Ray};
 use crate::pairing::PairView;
@@ -162,6 +167,11 @@ pub struct Panel {
     hand: usize,
     /// Pointer on the panel last frame (points).
     hover: Option<Pos2>,
+    /// Recent pointer positions of the panel's hand (for `PRESS_LOOKBACK`).
+    trail: std::collections::VecDeque<(Instant, Pos2)>,
+    /// Where the current press landed; the pointer stays there until the
+    /// ray leaves `PRESS_SLOP` (then it's a drag, e.g. a slider).
+    press: Option<Pos2>,
     /// What was drawn last; redraw when it changes.
     drawn: Option<String>,
     /// Something is drawn into the swapchain (it can be shown).
@@ -341,6 +351,8 @@ impl Panel {
             was_pressed: [false; 2],
             hand: 1,
             hover: None,
+            trail: std::collections::VecDeque::new(),
+            press: None,
             drawn: None,
             ready: false,
             open,
@@ -415,13 +427,44 @@ impl Panel {
             }
         }
         let hand = self.hand;
+        let now = Instant::now();
         let hover = hits[hand].as_ref().map(|h| h.pos);
         let pressed = pointers[hand].trigger;
-        let mut events = Vec::new();
+        let was = self.was_pressed[hand];
         match hover {
-            Some(pos) => {
+            Some(pos) => self.trail.push_back((now, pos)),
+            None => self.trail.clear(),
+        }
+        while self
+            .trail
+            .front()
+            .is_some_and(|(t, _)| now.duration_since(*t) > PRESS_LOOKBACK * 2)
+        {
+            self.trail.pop_front();
+        }
+        // Pulling the trigger jerks the controller: the press goes where the
+        // ray was just before, and holds there through small wobbles.
+        if pressed && !was {
+            self.press = hover.map(|pos| {
+                self.trail
+                    .iter()
+                    .rev()
+                    .find(|(t, _)| now.duration_since(*t) >= PRESS_LOOKBACK)
+                    .or(self.trail.front())
+                    .map_or(pos, |&(_, p)| p)
+            });
+        }
+        if let (Some(anchor), Some(pos)) = (self.press, hover)
+            && pos.distance(anchor) > PRESS_SLOP
+        {
+            self.press = None; // a real drag
+        }
+        let target = self.press.filter(|_| pressed || was).or(hover);
+        let mut events = Vec::new();
+        match (hover, target) {
+            (Some(_), Some(pos)) => {
                 events.push(egui::Event::PointerMoved(pos));
-                if pressed != self.was_pressed[hand] {
+                if pressed != was {
                     events.push(egui::Event::PointerButton {
                         pos,
                         button: egui::PointerButton::Primary,
@@ -430,8 +473,8 @@ impl Panel {
                     });
                 }
             }
-            None if self.hover.is_some() => {
-                if self.was_pressed[hand] {
+            _ if self.hover.is_some() => {
+                if was {
                     // released outside: no click
                     events.push(egui::Event::PointerButton {
                         pos: self.hover.unwrap_or_default(),
@@ -442,7 +485,10 @@ impl Panel {
                 }
                 events.push(egui::Event::PointerGone);
             }
-            None => {}
+            _ => {}
+        }
+        if !pressed {
+            self.press = None;
         }
         self.was_pressed = [pointers[0].trigger, pointers[1].trigger];
         self.hover = hover;

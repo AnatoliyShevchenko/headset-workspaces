@@ -220,11 +220,6 @@ pub enum Control {
     RateLimit {
         kbps: u32,
     },
-    /// Server → client: a text field on the desktop got / lost focus (the
-    /// headset can show / hide its keyboard).
-    TextFocus {
-        active: bool,
-    },
     /// Client app lost or regained XR focus (TZ §7.5).
     ClientFocus {
         focused: bool,
@@ -290,6 +285,14 @@ pub enum TextOp {
     /// … after the cursor (Delete).
     Delete(u32),
     Key(TextKey),
+    /// The word being composed (underlined in the headset keyboard); each
+    /// one replaces the previous, empty clears it. The server types it at
+    /// once and corrects it as it changes.
+    Preedit(String),
+    /// The composed word is final: this text replaces the preedit.
+    Commit(String),
+    /// This committed text just before the cursor goes (a correction).
+    Erase(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

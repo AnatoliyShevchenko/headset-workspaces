@@ -10,6 +10,8 @@ mod config;
 #[cfg(target_os = "android")]
 mod controls;
 #[cfg(target_os = "android")]
+mod filelog;
+#[cfg(target_os = "android")]
 mod mic;
 #[cfg(target_os = "android")]
 mod pairing;

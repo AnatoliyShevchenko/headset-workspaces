@@ -25,11 +25,7 @@ const PRESETS: [(u32, u32, u32); 4] = [
 
 #[unsafe(no_mangle)]
 fn android_main(app: AndroidApp) {
-    android_logger::init_once(
-        android_logger::Config::default()
-            .with_tag("headset-ws")
-            .with_max_level(log::LevelFilter::Debug),
-    );
+    crate::filelog::init(app.external_data_path().as_deref());
     info!("start");
     if let Err(e) = run(&app) {
         error!("fatal: {e}");
@@ -227,10 +223,6 @@ fn run(app: &AndroidApp) -> Res<()> {
     let mut ray_mouse = crate::raymouse::RayMouse::default();
     let mut last_frame = std::time::Instant::now();
     // The system keyboard (Gboard…) as a desktop keyboard.
-    // The keyboard follows text focus on the desktop: (wanted, since) to
-    // ride out quick hops between fields; `auto_shown` = we opened it.
-    let mut focus_wish: Option<(bool, std::time::Instant)> = None;
-    let mut auto_shown = false;
     let mut keyboard = jni_env(app)
         .and_then(|env| crate::text::Keyboard::new(app, env))
         .inspect_err(|e| warn!("system keyboard unavailable: {e}"))
@@ -554,7 +546,6 @@ fn run(app: &AndroidApp) -> Res<()> {
                         let show = !k.is_shown();
                         info!("system keyboard {}", if show { "on" } else { "off" });
                         k.set_shown(app, env, show);
-                        auto_shown = false; // the user decides now
                     }
                 }
                 Action::SetSound(on) => {
@@ -613,29 +604,6 @@ fn run(app: &AndroidApp) -> Res<()> {
             match crate::speaker::Speaker::start(v.jitter()) {
                 Ok(s) => speaker = Some(s),
                 Err(e) => warn!("{e} (retrying in 2 s)"),
-            }
-        }
-        if let Some(v) = &video
-            && let Some(active) = v.take_text_focus()
-        {
-            focus_wish = Some((active, std::time::Instant::now()));
-        }
-        if let Some((active, since)) = focus_wish
-            && since.elapsed() >= Duration::from_millis(250)
-            && let Some(k) = keyboard.as_mut()
-            && let Ok(env) = jni_env(app)
-        {
-            focus_wish = None;
-            if active && !k.is_shown() && k.has_physical_keyboard(env) {
-                debug!("text field focused, but a physical keyboard is connected");
-            } else if active && !k.is_shown() {
-                info!("text field focused: showing the keyboard");
-                k.set_shown(app, env, true);
-                auto_shown = true;
-            } else if !active && k.is_shown() && auto_shown {
-                info!("text field left: hiding the keyboard");
-                k.set_shown(app, env, false);
-                auto_shown = false;
             }
         }
         // Physical keys that went to the text field (Gboard open).

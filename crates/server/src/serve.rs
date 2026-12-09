@@ -379,16 +379,11 @@ async fn stream(
     let mut sound: Option<crate::sound::VirtualOutput> = None;
     // Typing from the headset keyboard (created on first use).
     let mut keyboard: Option<crate::vkbd::VirtualKeyboard> = None;
+    let mut text_router = crate::textroute::TextRouter::default();
     // A physical keyboard on the headset (created on first key).
     let mut physical_keyboard: Option<crate::keyboard::PhysicalKeyboard> = None;
     // The controller ray as a mouse (created on first use).
     let mut pointer: Option<crate::vptr::VirtualPointer> = None;
-    // Text field focus on the desktop → the headset shows its keyboard.
-    let (im_tx, mut im_rx) = mpsc::unbounded_channel::<bool>();
-    let _input_method =
-        tokio::task::block_in_place(|| crate::im::InputMethod::start(im_tx.clone()))
-            .inspect_err(|e| tracing::warn!("input method (keyboard follows text focus): {e:#}"))
-            .ok();
     // Bitrate adapted to the link from the client's reports.
     let mut rate = crate::rate::RateController::new(monitors.defaults.peak_kbps);
     ctl_tx
@@ -471,15 +466,17 @@ async fn stream(
                     }
                 }
                 Some(Control::Text(ops)) => {
-                    if keyboard.is_none() {
-                        match tokio::task::block_in_place(crate::vkbd::VirtualKeyboard::start) {
-                            Ok(k) => keyboard = Some(k),
-                            Err(e) => tracing::warn!("virtual keyboard: {e:#}"),
+                    text_router.route(ops, |presses| {
+                        if keyboard.is_none() {
+                            match tokio::task::block_in_place(crate::vkbd::VirtualKeyboard::start) {
+                                Ok(k) => keyboard = Some(k),
+                                Err(e) => tracing::warn!("virtual keyboard: {e:#}"),
+                            }
                         }
-                    }
-                    if let Some(k) = &keyboard {
-                        k.type_ops(ops);
-                    }
+                        if let Some(k) = &keyboard {
+                            k.type_ops(presses);
+                        }
+                    });
                 }
                 Some(Control::Audio { on }) => {
                     if on && sound.is_none() {
@@ -569,9 +566,6 @@ async fn stream(
                 }
                 _ => {}
             },
-            Some(active) = im_rx.recv() => {
-                ctl_tx.send(&Control::TextFocus { active }).await?;
-            }
             r = media.closed() => return r,
         }
     }

@@ -23,6 +23,11 @@ const SMOOTH: f32 = 0.75;
 const SCROLL_MIN: f32 = 150.0;
 const SCROLL_MAX: f32 = 4000.0;
 const STICK_DEADZONE: f32 = 0.2;
+/// How far back a press takes the cursor (the trigger's jerk).
+const PRESS_LOOKBACK: std::time::Duration = std::time::Duration::from_millis(80);
+/// How far (fraction of the monitor, ≈ 12 px at 1920) the ray may wander
+/// during a press before it counts as a drag.
+const PRESS_SLOP: f32 = 0.006;
 
 /// Where a ray meets a monitor.
 #[derive(Debug, Clone, Copy)]
@@ -45,6 +50,11 @@ pub struct RayMouse {
     pressed: Option<MouseButton>,
     was_trigger: [bool; 2],
     scroll: f32,
+    /// Recent smoothed spots (for `PRESS_LOOKBACK`).
+    trail: std::collections::VecDeque<(std::time::Instant, Spot)>,
+    /// Where the held button went down; the cursor stays until the ray
+    /// leaves `PRESS_SLOP`.
+    anchor: Option<Spot>,
 }
 
 impl RayMouse {
@@ -84,32 +94,31 @@ impl RayMouse {
         let p = &pointers[hand];
         let current = spots[hand];
 
-        if let Some((_, s)) = current {
-            let s = match self.sent {
-                Some(prev) if prev.monitor == s.monitor => Spot {
-                    x: prev.x + (s.x - prev.x) * SMOOTH,
-                    y: prev.y + (s.y - prev.y) * SMOOTH,
-                    ..s
-                },
-                _ => s,
-            };
-            let moved = self.sent.is_none_or(|prev| {
-                prev.monitor != s.monitor
-                    || (prev.x - s.x).abs() > DEADBAND
-                    || (prev.y - s.y).abs() > DEADBAND
-            });
-            if moved {
-                events.push(PointerEvent::Move {
-                    monitor: s.monitor,
-                    x: s.x,
-                    y: s.y,
-                });
-                self.sent = Some(s);
-            }
+        let now = std::time::Instant::now();
+        let smoothed = current.map(|(_, s)| match self.sent {
+            Some(prev) if prev.monitor == s.monitor => Spot {
+                x: prev.x + (s.x - prev.x) * SMOOTH,
+                y: prev.y + (s.y - prev.y) * SMOOTH,
+                ..s
+            },
+            _ => s,
+        });
+        match smoothed {
+            Some(s) => self.trail.push_back((now, s)),
+            None => self.trail.clear(),
+        }
+        while self
+            .trail
+            .front()
+            .is_some_and(|(t, _)| now.duration_since(*t) > PRESS_LOOKBACK * 2)
+        {
+            self.trail.pop_front();
         }
 
         // Trigger: left button, or right with grip (decided on press);
-        // press only on a monitor, release always.
+        // press only on a monitor, release always. Pulling it jerks the
+        // controller, so the press goes where the cursor was just before
+        // and the cursor holds there until the ray really moves (a drag).
         let was = std::mem::replace(&mut self.was_trigger[hand], p.trigger);
         if p.trigger && !was && current.is_some() && self.pressed.is_none() {
             let button = if p.grip {
@@ -117,6 +126,23 @@ impl RayMouse {
             } else {
                 MouseButton::Left
             };
+            let before = self
+                .trail
+                .iter()
+                .rev()
+                .find(|(t, _)| now.duration_since(*t) >= PRESS_LOOKBACK)
+                .or(self.trail.front())
+                .map(|&(_, s)| s)
+                .filter(|b| smoothed.is_some_and(|s| s.monitor == b.monitor));
+            if let Some(b) = before.or(self.sent) {
+                events.push(PointerEvent::Move {
+                    monitor: b.monitor,
+                    x: b.x,
+                    y: b.y,
+                });
+                self.sent = Some(b);
+                self.anchor = Some(b);
+            }
             self.pressed = Some(button);
             events.push(PointerEvent::Button {
                 button,
@@ -129,6 +155,31 @@ impl RayMouse {
                 button,
                 pressed: false,
             });
+            self.anchor = None;
+        }
+
+        if let Some(s) = smoothed {
+            if let Some(a) = self.anchor
+                && (a.monitor != s.monitor
+                    || (a.x - s.x).abs() > PRESS_SLOP
+                    || (a.y - s.y).abs() > PRESS_SLOP)
+            {
+                self.anchor = None; // a real drag
+            }
+            let moved = self.anchor.is_none()
+                && self.sent.is_none_or(|prev| {
+                    prev.monitor != s.monitor
+                        || (prev.x - s.x).abs() > DEADBAND
+                        || (prev.y - s.y).abs() > DEADBAND
+                });
+            if moved {
+                events.push(PointerEvent::Move {
+                    monitor: s.monitor,
+                    x: s.x,
+                    y: s.y,
+                });
+                self.sent = Some(s);
+            }
         }
 
         // Scrolling: speed grows with the square of the deflection.
