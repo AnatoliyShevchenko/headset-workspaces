@@ -46,6 +46,34 @@ pub struct Peripherals {
 }
 
 impl Peripherals {
+    /// A key of the headset's keyboard (Linux code), from either path
+    /// (input events, or the text field while Gboard is open): Super+Esc
+    /// switches the mouse, anything else goes to the desktop.
+    pub fn key(&mut self, code: i32, pressed: bool) -> Vec<Out> {
+        match code {
+            KEY_LEFTMETA => self.meta[0] = pressed,
+            KEY_RIGHTMETA => self.meta[1] = pressed,
+            KEY_ESC if pressed && (self.meta[0] || self.meta[1]) => {
+                self.swallow_esc = true;
+                self.on_panel = !self.on_panel;
+                let mut out = vec![Out::MouseToPanel(self.on_panel)];
+                if !self.on_panel && self.buttons & 1 != 0 {
+                    out.push(Out::PanelButton(false));
+                }
+                return out;
+            }
+            KEY_ESC if !pressed && self.swallow_esc => {
+                self.swallow_esc = false;
+                return Vec::new();
+            }
+            _ => {}
+        }
+        vec![Out::Key {
+            code: code as u32,
+            pressed,
+        }]
+    }
+
     /// Translates `e`. `None`: not ours — the system handles it (the
     /// headset's volume buttons, controllers, …).
     pub fn translate(&mut self, e: &InputEvent) -> Option<Vec<Out>> {
@@ -69,28 +97,7 @@ impl Peripherals {
                     KeyAction::Up => false,
                     _ => return Some(Vec::new()),
                 };
-                match k.scan_code() {
-                    KEY_LEFTMETA => self.meta[0] = pressed,
-                    KEY_RIGHTMETA => self.meta[1] = pressed,
-                    KEY_ESC if pressed && (self.meta[0] || self.meta[1]) => {
-                        self.swallow_esc = true;
-                        self.on_panel = !self.on_panel;
-                        let mut out = vec![Out::MouseToPanel(self.on_panel)];
-                        if !self.on_panel && self.buttons & 1 != 0 {
-                            out.push(Out::PanelButton(false));
-                        }
-                        return Some(out);
-                    }
-                    KEY_ESC if !pressed && self.swallow_esc => {
-                        self.swallow_esc = false;
-                        return Some(Vec::new());
-                    }
-                    _ => {}
-                }
-                Some(vec![Out::Key {
-                    code: k.scan_code() as u32,
-                    pressed,
-                }])
+                Some(self.key(k.scan_code(), pressed))
             }
             InputEvent::MotionEvent(m) if m.source() == Source::Mouse => {
                 let mut out = Vec::new();

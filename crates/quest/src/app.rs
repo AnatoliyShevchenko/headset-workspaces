@@ -39,6 +39,41 @@ fn android_main(app: AndroidApp) {
 
 type Res<T> = Result<T, String>;
 
+/// Where a keyboard / mouse event of the headset goes.
+fn peripheral_out(
+    o: crate::peripherals::Out,
+    video: Option<&crate::video::Video>,
+    panel: &mut ctl_panel::Panel,
+) {
+    use crate::peripherals::Out;
+    match o {
+        Out::Key { code, pressed } => {
+            if let Some(v) = video {
+                v.send_key(code, pressed)
+            }
+        }
+        Out::Pointer(ev) => {
+            if let Some(v) = video {
+                v.send_pointer(ev)
+            }
+        }
+        Out::MouseToPanel(on) => {
+            info!(
+                "mouse {}",
+                if on {
+                    "on the panel"
+                } else {
+                    "back on the desktop"
+                }
+            );
+            panel.set_mouse(on);
+        }
+        Out::PanelMove(dx, dy) => panel.mouse_move(dx, dy),
+        Out::PanelButton(p) => panel.mouse_button(p),
+        Out::PanelScroll(px) => panel.mouse_scroll(px),
+    }
+}
+
 fn err<E: std::fmt::Debug>(what: &'static str) -> impl FnOnce(E) -> String {
     move |e| format!("{what}: {e:?}")
 }
@@ -282,34 +317,8 @@ fn run(app: &AndroidApp) -> Res<()> {
             // rest (volume buttons…) back to the system.
             while events.next(|e| match peripherals.translate(e) {
                 Some(out) => {
-                    use crate::peripherals::Out;
                     for o in out {
-                        match o {
-                            Out::Key { code, pressed } => {
-                                if let Some(v) = &video {
-                                    v.send_key(code, pressed)
-                                }
-                            }
-                            Out::Pointer(ev) => {
-                                if let Some(v) = &video {
-                                    v.send_pointer(ev)
-                                }
-                            }
-                            Out::MouseToPanel(on) => {
-                                info!(
-                                    "mouse {}",
-                                    if on {
-                                        "on the panel"
-                                    } else {
-                                        "back on the desktop"
-                                    }
-                                );
-                                panel.set_mouse(on);
-                            }
-                            Out::PanelMove(dx, dy) => panel.mouse_move(dx, dy),
-                            Out::PanelButton(p) => panel.mouse_button(p),
-                            Out::PanelScroll(px) => panel.mouse_scroll(px),
-                        }
+                        peripheral_out(o, video.as_ref(), &mut panel);
                     }
                     InputStatus::Handled
                 }
@@ -562,7 +571,7 @@ fn run(app: &AndroidApp) -> Res<()> {
                     if let Some(k) = keyboard.as_mut()
                         && let Ok(env) = jni_env(app)
                     {
-                        let show = !k.is_shown();
+                        let show = !k.is_shown(env);
                         info!("system keyboard {}", if show { "on" } else { "off" });
                         k.set_shown(app, env, show);
                     }
@@ -626,11 +635,11 @@ fn run(app: &AndroidApp) -> Res<()> {
             }
         }
         // Physical keys that went to the text field (Gboard open).
-        if let Some(k) = &keyboard
-            && let Some(v) = &video
-        {
+        if let Some(k) = &keyboard {
             for (code, pressed) in k.poll_keys() {
-                v.send_key(code, pressed);
+                for o in peripherals.key(code as i32, pressed) {
+                    peripheral_out(o, video.as_ref(), &mut panel);
+                }
             }
         }
         if let Some(k) = keyboard.as_mut() {

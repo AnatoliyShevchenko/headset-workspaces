@@ -11,6 +11,7 @@ import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
+import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.view.inputmethod.BaseInputConnection;
 import android.view.inputmethod.EditorInfo;
@@ -62,6 +63,13 @@ public final class TextInput extends View {
 
     private static TextInput view;
 
+    /** Keyboard visible as the system last said: 1 yes, 0 no, -1 unknown. */
+    private static volatile int imeState = -1;
+
+    public static int imeState() {
+        return imeState;
+    }
+
     private TextInput(Context context) {
         super(context);
         setFocusable(true);
@@ -81,6 +89,12 @@ public final class TextInput extends View {
                 w.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING
                         | WindowManager.LayoutParams.SOFT_INPUT_STATE_UNCHANGED);
                 view = new TextInput(activity);
+                // The system shows / hides the keyboard on its own too (its
+                // hide key, focus changes): follow it here.
+                view.setOnApplyWindowInsetsListener((v, insets) -> {
+                    imeState = insets.isVisible(WindowInsets.Type.ime()) ? 1 : 0;
+                    return insets;
+                });
                 activity.addContentView(view, new ViewGroup.LayoutParams(1, 1));
             }
             view.requestFocus();

@@ -118,8 +118,35 @@ impl Keyboard {
         self.keys.try_iter().collect()
     }
 
-    pub fn is_shown(&self) -> bool {
-        self.shown
+    /// The keyboard is on screen: as the system reports it, else as we
+    /// last set it.
+    pub fn is_shown(&self, env: *mut jni_sys::JNIEnv) -> bool {
+        let state = unsafe {
+            let f = &**env;
+            let m = (f.GetStaticMethodID.unwrap())(
+                env,
+                self.class,
+                c"imeState".as_ptr(),
+                c"()I".as_ptr(),
+            );
+            if m.is_null() {
+                (f.ExceptionClear.unwrap())(env);
+                -1
+            } else {
+                let r = (f.CallStaticIntMethodA.unwrap())(env, self.class, m, std::ptr::null());
+                if (f.ExceptionCheck.unwrap())(env) != 0 {
+                    (f.ExceptionClear.unwrap())(env);
+                    -1
+                } else {
+                    r
+                }
+            }
+        };
+        match state {
+            0 => false,
+            1 => true,
+            _ => self.shown,
+        }
     }
 
     /// Shows or hides the system keyboard.
