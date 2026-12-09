@@ -65,6 +65,10 @@ pub async fn serve(listen: SocketAddr, cfg: ServeConfig, token: String) -> Resul
     }
 }
 
+/// Pause between turning physical monitors off/on and adding/removing the
+/// VR ones, so the desktop shell sees one change at a time.
+const OUTPUT_SETTLE: Duration = Duration::from_millis(500);
+
 fn now_us() -> u64 {
     monotonic_now().as_micros() as u64
 }
@@ -224,6 +228,9 @@ async fn run_session(
     tokio::task::block_in_place(|| monitors.restore())?;
     // Only once the VR monitors exist, so the desktop always has a monitor.
     let physical = if cfg.disable_physical {
+        // One monitor change at a time: shells (Noctalia) were seen to
+        // crash on a new output and a disabled one landing together.
+        tokio::time::sleep(OUTPUT_SETTLE).await;
         match tokio::task::spawn_blocking(PhysicalOff::disable_all).await? {
             Ok(p) => Some(p),
             Err(e) => {
@@ -263,7 +270,10 @@ async fn run_session(
         if let Err(e) = monitors.record_workspaces() {
             tracing::warn!("saving workspace placement: {e:#}");
         }
-        drop(physical);
+        if physical.is_some() {
+            drop(physical);
+            std::thread::sleep(OUTPUT_SETTLE); // as above, one change at a time
+        }
         drop(monitors);
     })
     .await?;
