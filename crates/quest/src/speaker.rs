@@ -41,18 +41,16 @@ pub struct Jitter {
     /// Tells the callback to drop what it has (new stream).
     flush: Arc<AtomicBool>,
     pub dropped: u64,
+    /// Opus, stereo 48 kHz (made on first packet).
+    decoder: Option<opus::Decoder>,
 }
 
 impl Jitter {
     pub fn push(&mut self, p: &AudioPacket) {
-        if p.codec != AudioCodec::Pcm16Stereo48k {
+        if p.codec != AudioCodec::Opus || self.producer.is_none() {
             return;
         }
-        let Some(producer) = self.producer.as_mut() else {
-            return;
-        };
-        let chunk = p.data.len() / 2;
-        let mut fill = 0;
+        let mut lost = 0;
         if let Some(next) = self.next_seq {
             let gap = p.seq.wrapping_sub(next);
             if gap > u32::MAX / 2 {
@@ -60,17 +58,38 @@ impl Jitter {
                     return; // late or duplicate
                 }
                 // far behind: the server started a new stream
+                self.decoder = None;
             } else {
-                fill = (gap as usize * chunk).min(MAX_FILL);
+                lost = gap;
             }
         }
         self.next_seq = Some(p.seq.wrapping_add(1));
-        let samples = std::iter::repeat_n(0i16, fill).chain(
-            p.data
-                .chunks_exact(2)
-                .map(|b| i16::from_le_bytes([b[0], b[1]])),
-        );
-        for s in samples {
+        if self.decoder.is_none() {
+            match opus::Decoder::new(48_000, opus::Channels::Stereo) {
+                Ok(d) => self.decoder = Some(d),
+                Err(e) => return log::warn!("sound: opus decoder: {e}"),
+            }
+        }
+        // Lost packets (10 ms each): Opus conceals them, up to MAX_FILL.
+        let conceal = (lost as usize).min(MAX_FILL / (10 * PER_MS));
+        for _ in 0..conceal {
+            self.decode(&[]);
+        }
+        self.decode(&p.data);
+    }
+
+    /// One packet (empty: conceal a lost one) into the ring.
+    fn decode(&mut self, packet: &[u8]) {
+        let (Some(decoder), Some(producer)) = (self.decoder.as_mut(), self.producer.as_mut())
+        else {
+            return;
+        };
+        let mut pcm = [0i16; 2 * 2880]; // up to 60 ms stereo
+        let frames = match decoder.decode(packet, &mut pcm, false) {
+            Ok(n) => n,
+            Err(e) => return log::debug!("sound: opus: {e}"),
+        };
+        for &s in &pcm[..frames * 2] {
             if producer.push(s).is_err() {
                 self.dropped += 1; // ring full: the callback catches up
                 break;
@@ -81,6 +100,7 @@ impl Jitter {
     /// After a reconnect the sequence starts over and old audio is stale.
     pub fn reset(&mut self) {
         self.next_seq = None;
+        self.decoder = None;
         self.flush.store(true, Ordering::Release);
     }
 }

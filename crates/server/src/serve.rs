@@ -65,6 +65,10 @@ pub async fn serve(listen: SocketAddr, cfg: ServeConfig, token: String) -> Resul
     }
 }
 
+/// How long after the connection is gone the physical monitors may stay
+/// off before the watchdog turns them back on.
+const TEARDOWN_LIMIT: Duration = Duration::from_secs(3);
+
 /// Pause between turning physical monitors off/on and adding/removing the
 /// VR ones, so the desktop shell sees one change at a time.
 const OUTPUT_SETTLE: Duration = Duration::from_millis(500);
@@ -253,6 +257,17 @@ async fn run_session(
     } else {
         Frames::Datagrams(rx)
     };
+    // If the headset is gone but the teardown below hangs, the physical
+    // monitors come back anyway: the user must never be left blind.
+    let watchdog = physical.as_ref().map(|_| {
+        let media = media.clone();
+        AbortOnDrop(tokio::spawn(async move {
+            let _ = media.closed().await;
+            tokio::time::sleep(TEARDOWN_LIMIT).await;
+            tokio::task::spawn_blocking(crate::cleanup::reenable_disabled_now).await?;
+            Ok(())
+        }))
+    });
     let result = stream(
         &media,
         &mut ctl_tx,
@@ -272,6 +287,7 @@ async fn run_session(
         }
         if physical.is_some() {
             drop(physical);
+            drop(watchdog);
             std::thread::sleep(OUTPUT_SETTLE); // as above, one change at a time
         }
         drop(monitors);
@@ -971,12 +987,20 @@ impl Monitors {
             .iter()
             .map(|(id, s)| (s.pipeline.output().0.clone(), id.0))
             .collect();
-        self.state.workspaces = self
+        let placement: BTreeMap<_, _> = self
             .backend
             .workspaces()?
             .into_iter()
             .filter_map(|w| Some((w.id.0, *slot_of.get(&w.output.0)?)))
             .collect();
+        // A live VR monitor always shows a workspace: nothing found means the
+        // outputs are already gone (connection lost first), so keep what
+        // was saved instead of forgetting it.
+        if placement.is_empty() {
+            tracing::debug!("VR monitors already gone: workspace placement kept");
+            return Ok(());
+        }
+        self.state.workspaces = placement;
         tracing::info!("workspaces on VR monitors: {:?}", self.state.workspaces);
         self.state.save()
     }

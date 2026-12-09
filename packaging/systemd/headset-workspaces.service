@@ -7,7 +7,9 @@ Documentation=https://github.com/AnatoliyShevchenko/headset-workspaces
 # Extra options (--bitrate, --mode, --keep-physical, …):
 #   systemctl --user edit headset-workspaces
 ExecStart=/usr/bin/headset-workspaces-server serve
-# SIGTERM: physical monitors, sound and microphone are put back.
+# SIGTERM: physical monitors, sound and microphone are put back, and the
+# server exits with 130 (as on Ctrl-C) — a normal stop, not a failure.
+SuccessExitStatus=130
 Restart=on-failure
 RestartSec=3
 TimeoutStopSec=10

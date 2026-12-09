@@ -197,6 +197,10 @@ pub async fn run_client(
     let mut feedback_tick = tokio::time::interval(FEEDBACK_EVERY);
     let mut seq = 0u32;
     let mut mic_seq = 0u32;
+    // Voice: mono, ~32 kbit/s (vs 768 raw).
+    let mut mic_encoder =
+        opus::Encoder::new(48_000, opus::Channels::Mono, opus::Application::Voip)?;
+    mic_encoder.set_bitrate(opus::Bitrate::Bits(32_000))?;
     // Audio captured before this session is stale.
     if let Some(m) = mic.as_deref_mut() {
         while m.try_recv().is_ok() {}
@@ -298,13 +302,26 @@ pub async fn run_client(
                     None => std::future::pending().await,
                 }
             } => {
-                media.send(&Media::Mic(AudioPacket {
-                    seq: mic_seq,
-                    timestamp: now_us(),
-                    codec: AudioCodec::Pcm16Mono48k,
-                    data,
-                }))?;
-                mic_seq = mic_seq.wrapping_add(1);
+                // 10 ms of s16 mono 48 kHz → one Opus packet.
+                let pcm: Vec<i16> = data
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|b| i16::from_le_bytes(*b))
+                    .collect();
+                let mut packet = [0u8; 1500];
+                match mic_encoder.encode(&pcm, &mut packet) {
+                    Ok(n) => {
+                        media.send(&Media::Mic(AudioPacket {
+                            seq: mic_seq,
+                            timestamp: now_us(),
+                            codec: AudioCodec::Opus,
+                            data: packet[..n].to_vec(),
+                        }))?;
+                        mic_seq = mic_seq.wrapping_add(1);
+                    }
+                    Err(e) => tracing::debug!("mic: opus: {e}"),
+                }
             }
             _ = ping.tick() => {
                 seq += 1;

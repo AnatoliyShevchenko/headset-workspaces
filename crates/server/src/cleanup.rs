@@ -49,6 +49,23 @@ pub fn track_disabled(name: &OutputName) {
     journal();
 }
 
+/// Safety net for a session whose teardown got stuck: physical monitors
+/// back on now (config reload), so the desktop is usable. Their owner still
+/// does its own restore later (a second reload, harmless).
+pub fn reenable_disabled_now() {
+    let first = DISABLED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .first()
+        .cloned();
+    if let Some(first) = first {
+        match HyprlandBackend::connect().and_then(|mut b| b.set_output_enabled(&first, true)) {
+            Ok(()) => tracing::warn!("session teardown is stuck: physical monitors back on"),
+            Err(e) => tracing::error!("FAILED to re-enable physical monitors: {e:#}"),
+        }
+    }
+}
+
 /// The output is back on (restored by its owner).
 pub fn untrack_disabled(name: &OutputName) {
     DISABLED

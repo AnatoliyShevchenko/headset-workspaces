@@ -9,12 +9,12 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 pub mod video;
 
 /// Bumped on every incompatible change; checked in the handshake.
-pub const PROTOCOL_VERSION: u32 = 15;
+pub const PROTOCOL_VERSION: u32 = 16;
 
 /// QUIC ALPN identifier.
 /// Carries the protocol version, so a mismatched peer fails the TLS
 /// handshake instead of misparsing messages (keep in sync, see test).
-pub const ALPN: &[u8] = b"headset-workspaces/15";
+pub const ALPN: &[u8] = b"headset-workspaces/16";
 
 /// Default server UDP port.
 pub const DEFAULT_PORT: u16 = 47800;
@@ -329,6 +329,8 @@ pub enum AudioCodec {
     Pcm16Mono48k,
     /// Signed 16-bit little-endian PCM, 48 kHz, stereo interleaved.
     Pcm16Stereo48k,
+    /// One Opus packet (10 ms), 48 kHz; mono for the microphone, stereo
+    /// for desktop sound.
     Opus,
 }
 

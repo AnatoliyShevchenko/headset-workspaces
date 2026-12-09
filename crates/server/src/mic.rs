@@ -29,6 +29,7 @@ pub struct VirtualMic {
     previous_default: Option<String>,
     next_seq: Option<u32>,
     dropped: u64,
+    decoder: opus::Decoder,
 }
 
 pub(crate) fn pactl(args: &[&str]) -> Result<String> {
@@ -96,11 +97,12 @@ impl VirtualMic {
             previous_default,
             next_seq: None,
             dropped: 0,
+            decoder: opus::Decoder::new(48_000, opus::Channels::Mono)?,
         })
     }
 
     pub fn push(&mut self, p: &AudioPacket) {
-        if p.codec != AudioCodec::Pcm16Mono48k {
+        if p.codec != AudioCodec::Opus {
             tracing::debug!("mic: unsupported codec {:?}", p.codec);
             return;
         }
@@ -109,12 +111,27 @@ impl VirtualMic {
             if gap > u32::MAX / 2 {
                 return; // late duplicate / reordered: already past it
             }
+            // Lost packets: Opus conceals them (better than silence).
             for _ in 0..gap.min(MAX_FILL) {
-                self.write(&[0u8; CHUNK_BYTES]);
+                self.decode(&[]);
             }
         }
         self.next_seq = Some(p.seq.wrapping_add(1));
-        self.write(&p.data);
+        self.decode(&p.data);
+    }
+
+    /// One packet (empty: conceal a lost one) → PCM into the pipe.
+    fn decode(&mut self, packet: &[u8]) {
+        let mut pcm = [0i16; CHUNK_BYTES / 2];
+        let n = match self.decoder.decode(packet, &mut pcm, false) {
+            Ok(n) => n,
+            Err(e) => {
+                tracing::debug!("mic: opus: {e}");
+                return;
+            }
+        };
+        let bytes: Vec<u8> = pcm[..n].iter().flat_map(|s| s.to_le_bytes()).collect();
+        self.write(&bytes);
     }
 
     fn write(&mut self, data: &[u8]) {
