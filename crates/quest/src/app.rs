@@ -282,14 +282,33 @@ fn run(app: &AndroidApp) -> Res<()> {
             // rest (volume buttons…) back to the system.
             while events.next(|e| match peripherals.translate(e) {
                 Some(out) => {
-                    if let Some(v) = &video {
-                        for o in out {
-                            match o {
-                                crate::peripherals::Out::Key { code, pressed } => {
+                    use crate::peripherals::Out;
+                    for o in out {
+                        match o {
+                            Out::Key { code, pressed } => {
+                                if let Some(v) = &video {
                                     v.send_key(code, pressed)
                                 }
-                                crate::peripherals::Out::Pointer(ev) => v.send_pointer(ev),
                             }
+                            Out::Pointer(ev) => {
+                                if let Some(v) = &video {
+                                    v.send_pointer(ev)
+                                }
+                            }
+                            Out::MouseToPanel(on) => {
+                                info!(
+                                    "mouse {}",
+                                    if on {
+                                        "on the panel"
+                                    } else {
+                                        "back on the desktop"
+                                    }
+                                );
+                                panel.set_mouse(on);
+                            }
+                            Out::PanelMove(dx, dy) => panel.mouse_move(dx, dy),
+                            Out::PanelButton(p) => panel.mouse_button(p),
+                            Out::PanelScroll(px) => panel.mouse_scroll(px),
                         }
                     }
                     InputStatus::Handled

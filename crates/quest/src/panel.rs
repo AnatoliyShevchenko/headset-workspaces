@@ -21,6 +21,17 @@ use openxr as xr;
 
 use crate::arc::Anchor;
 
+/// Panel points per mouse pixel.
+const MOUSE_SPEED: f32 = 0.6;
+
+/// The physical mouse on the panel.
+struct PanelMouse {
+    pos: Pos2,
+    pressed: bool,
+    /// Wheel since the last frame (points).
+    scroll: f32,
+}
+
 /// How far back the press position is taken from (the trigger's jerk).
 const PRESS_LOOKBACK: std::time::Duration = std::time::Duration::from_millis(80);
 /// How far (points) the ray may wander during a press and still click.
@@ -167,11 +178,16 @@ pub struct Panel {
     hand: usize,
     /// Pointer on the panel last frame (points).
     hover: Option<Pos2>,
+    /// The panel mouse's button last frame.
+    was_mouse: bool,
     /// Recent pointer positions of the panel's hand (for `PRESS_LOOKBACK`).
     trail: std::collections::VecDeque<(Instant, Pos2)>,
     /// Where the current press landed; the pointer stays there until the
     /// ray leaves `PRESS_SLOP` (then it's a drag, e.g. a slider).
     press: Option<Pos2>,
+    /// A physical mouse drives the panel (Super+Esc): its cursor, button,
+    /// and wheel not yet handed to egui. Wins over the rays.
+    mouse: Option<PanelMouse>,
     /// What was drawn last; redraw when it changes.
     drawn: Option<String>,
     /// Something is drawn into the swapchain (it can be shown).
@@ -351,8 +367,10 @@ impl Panel {
             was_pressed: [false; 2],
             hand: 1,
             hover: None,
+            was_mouse: false,
             trail: std::collections::VecDeque::new(),
             press: None,
+            mouse: None,
             drawn: None,
             ready: false,
             open,
@@ -405,6 +423,35 @@ impl Panel {
         self.open = open;
     }
 
+    /// The physical mouse takes over the panel (cursor in the middle) or
+    /// gives it back.
+    pub fn set_mouse(&mut self, on: bool) {
+        self.mouse = on.then(|| PanelMouse {
+            pos: region(self.drawn_open).rect_points().center(),
+            pressed: false,
+            scroll: 0.0,
+        });
+    }
+
+    pub fn mouse_move(&mut self, dx: f32, dy: f32) {
+        let rect = region(self.drawn_open).rect_points();
+        if let Some(m) = &mut self.mouse {
+            m.pos = rect.clamp(m.pos + Vec2::new(dx, dy) * MOUSE_SPEED);
+        }
+    }
+
+    pub fn mouse_button(&mut self, pressed: bool) {
+        if let Some(m) = &mut self.mouse {
+            m.pressed = pressed;
+        }
+    }
+
+    pub fn mouse_scroll(&mut self, px: f32) {
+        if let Some(m) = &mut self.mouse {
+            m.scroll += px;
+        }
+    }
+
     /// Handles the pointers and redraws if needed. Returns the actions
     /// clicked and the beam to show (if a ray hits the panel).
     pub fn update(
@@ -428,9 +475,20 @@ impl Panel {
         }
         let hand = self.hand;
         let now = Instant::now();
-        let hover = hits[hand].as_ref().map(|h| h.pos);
-        let pressed = pointers[hand].trigger;
-        let was = self.was_pressed[hand];
+        let mut hover = hits[hand].as_ref().map(|h| h.pos);
+        let mut pressed = pointers[hand].trigger;
+        let mut was = self.was_pressed[hand];
+        let mut wheel = 0.0;
+        if let Some(m) = &mut self.mouse {
+            // The mouse's own cursor: no rays, no trigger jerk to undo.
+            hover = Some(m.pos);
+            was = self.was_mouse;
+            pressed = m.pressed;
+            self.was_mouse = m.pressed;
+            wheel = std::mem::take(&mut m.scroll);
+            self.trail.clear();
+            self.press = None;
+        }
         match hover {
             Some(pos) => self.trail.push_back((now, pos)),
             None => self.trail.clear(),
@@ -490,11 +548,23 @@ impl Panel {
         if !pressed {
             self.press = None;
         }
-        self.was_pressed = [pointers[0].trigger, pointers[1].trigger];
+        if wheel != 0.0 {
+            events.push(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: Vec2::new(0.0, wheel),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: Default::default(),
+            });
+        }
+        if self.mouse.is_none() {
+            self.was_pressed = [pointers[0].trigger, pointers[1].trigger];
+        }
         self.hover = hover;
 
         let beam = pointers[hand]
             .ray
+            .filter(|_| self.mouse.is_none())
             .zip(hits[hand].as_ref())
             .and_then(|(r, h)| beam(r, h.t));
 
