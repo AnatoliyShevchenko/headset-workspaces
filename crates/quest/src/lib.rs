@@ -22,6 +22,8 @@ mod peripherals;
 #[cfg(target_os = "android")]
 mod raymouse;
 #[cfg(target_os = "android")]
+mod scenery;
+#[cfg(target_os = "android")]
 mod speaker;
 #[cfg(target_os = "android")]
 mod text;

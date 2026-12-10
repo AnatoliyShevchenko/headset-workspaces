@@ -275,6 +275,10 @@ fn run(app: &AndroidApp) -> Res<()> {
         egl.get_proc_address(name)
             .map_or(ptr::null(), |f| f as *const c_void)
     })?;
+    // Sky and floor around the monitors when mixed reality is off.
+    let mut scenery = crate::scenery::Scenery::new(panel.gl(), &instance, system, &session)
+        .inspect_err(|e| warn!("scenery: {e} (black background)"))
+        .ok();
     let view_space = session
         .create_reference_space(xr::ReferenceSpaceType::VIEW, xr::Posef::IDENTITY)
         .map_err(err("create VIEW space"))?;
@@ -754,8 +758,36 @@ fn run(app: &AndroidApp) -> Res<()> {
             live_count = now_live;
         }
 
-        // Layers bottom-up: the room (mixed reality), then the monitors. In
-        // VR mode the room is left out: black void, no projection layer.
+        // Layers bottom-up: the room (mixed reality) or the scenery (VR
+        // mode), then the monitors.
+        let scenery_views = scenery
+            .as_mut()
+            .filter(|_| !mixed_reality && state.should_render)
+            .and_then(|s| {
+                s.render(&session, &space, state.predicted_display_time)
+                    .inspect_err(|e| warn!("scenery: {e}"))
+                    .ok()
+                    .flatten()
+            });
+        let projection_views: Vec<xr::CompositionLayerProjectionView<'_, xr::OpenGlEs>> =
+            match (&scenery, scenery_views) {
+                (Some(s), Some(views)) => views
+                    .iter()
+                    .enumerate()
+                    .map(|(e, v)| {
+                        xr::CompositionLayerProjectionView::new()
+                            .pose(v.pose)
+                            .fov(v.fov)
+                            .sub_image(s.sub_image(e))
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
+        let projection = (!projection_views.is_empty()).then(|| {
+            xr::CompositionLayerProjection::new()
+                .space(&space)
+                .views(&projection_views)
+        });
         // (openxr 0.22 doesn't export the passthrough layer builder: raw struct.)
         let room = passthrough
             .as_ref()
@@ -821,6 +853,7 @@ fn run(app: &AndroidApp) -> Res<()> {
             })
             .collect();
         let mut layers: Vec<&xr::CompositionLayerBase<'_, xr::OpenGlEs>> = Vec::new();
+        layers.extend(projection.iter().map(|p| &**p));
         if let Some(room) = &room {
             // SAFETY: every composition layer starts with the base header and
             // CompositionLayerBase is repr(transparent) over it — the same

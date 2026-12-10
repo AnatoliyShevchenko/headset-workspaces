@@ -281,6 +281,11 @@ struct Hit {
 }
 
 impl Panel {
+    /// The GL functions (shared with the scenery).
+    pub fn gl(&self) -> Arc<glow::Context> {
+        self.gl.clone()
+    }
+
     /// Needs the EGL context of the session current on this thread.
     pub fn new(
         open: bool,
