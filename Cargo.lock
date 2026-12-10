@@ -781,7 +781,7 @@ dependencies = [
 
 [[package]]
 name = "headset-workspaces-desktop"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "headset-workspaces-protocol",
@@ -793,7 +793,7 @@ dependencies = [
 
 [[package]]
 name = "headset-workspaces-protocol"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "postcard",
  "serde",
@@ -802,7 +802,7 @@ dependencies = [
 
 [[package]]
 name = "headset-workspaces-quest"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "android-activity",
  "android_logger",
@@ -825,7 +825,7 @@ dependencies = [
 
 [[package]]
 name = "headset-workspaces-server"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "ctrlc",
@@ -849,7 +849,7 @@ dependencies = [
 
 [[package]]
 name = "headset-workspaces-transport"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "bytes",
