@@ -89,6 +89,10 @@ pub enum Action {
     MoveMonitor(MonitorId, bool),
     SetPassthrough(bool),
     Recenter,
+    /// Read the controllers lying on the desk in 3 s: the desk window.
+    MarkDesk,
+    /// No desk window.
+    ClearDesk,
     /// New width of a 1080p monitor, metres.
     SetWidth(f32),
     /// New curvature radius, metres; 0 = flat.
@@ -131,6 +135,16 @@ const WIDTH_MIN: f32 = 0.8;
 const WIDTH_MAX: f32 = 3.0;
 
 /// What the panel shows.
+/// The desk window, for the panel.
+#[derive(Debug, Clone, Copy)]
+pub struct DeskView {
+    pub marked: bool,
+    /// Seconds until the controllers are read.
+    pub countdown: Option<u32>,
+    /// The last marking didn't see both controllers.
+    pub failed: bool,
+}
+
 pub struct Model<'a> {
     pub servers: &'a [Server],
     /// Searching / pairing in progress (replaces the controls).
@@ -140,6 +154,8 @@ pub struct Model<'a> {
     pub monitors: Vec<&'a MonitorInfo>,
     /// Passthrough is available / on.
     pub passthrough: Option<bool>,
+    /// The desk window (None: can't be shown here).
+    pub desk: Option<DeskView>,
     /// Width of a 1080p monitor, metres.
     pub width: f32,
     /// Distance to the monitors, metres.
@@ -1313,6 +1329,33 @@ fn contents(
                     }
                 });
                 ui.end_row();
+                // The desk window: its own row (the "Вид" row is full).
+                if let Some(d) = m.desk
+                    && m.passthrough == Some(false)
+                {
+                    ui.label("Стол");
+                    ui.horizontal(|ui| match d.countdown {
+                        Some(n) => {
+                            ui.label(
+                                RichText::new(format!("Положи контроллеры вдоль края стола… {n}"))
+                                    .color(Color32::LIGHT_BLUE),
+                            );
+                        }
+                        None => {
+                            let label = if d.marked { "Отметить заново" } else { "Окно на стол" };
+                            if ui.button(label).clicked() {
+                                actions.push(Action::MarkDesk);
+                            }
+                            if d.marked && ui.button("Убрать").clicked() {
+                                actions.push(Action::ClearDesk);
+                            }
+                            if d.failed {
+                                ui.label(RichText::new("не видно контроллеры").color(Color32::GRAY));
+                            }
+                        }
+                    });
+                    ui.end_row();
+                }
             });
     });
 }
@@ -1360,7 +1403,7 @@ fn fingerprint(m: &Model, selected: MonitorId) -> String {
             .map(|i| (i.id, i.width, i.height, i.scale_milli, i.x))
             .collect::<Vec<_>>(),
         m.passthrough,
-    ) + &format!("{:?}", m.pairing)
+    ) + &format!("{:?}{:?}", m.pairing, m.desk)
         + &format!(
             "{:.2}/{:.2}/{:.2}/{:?}",
             m.width, m.curve, m.distance, m.mic

@@ -39,6 +39,52 @@ fn android_main(app: AndroidApp) {
 
 type Res<T> = Result<T, String>;
 
+/// The desk zone from the controllers lying along the desk's front edge
+/// (aim origins, LOCAL `space`); the direction to the middle monitor only
+/// says which side is "away". Kept in `stage`.
+fn mark_desk(
+    pointers: &[crate::controls::Pointer; 2],
+    placed: &[arc::Placed],
+    space: &xr::Space,
+    stage: Option<&xr::Space>,
+    time: xr::Time,
+) -> Option<crate::passthrough::Zone> {
+    use crate::panel::{add, rot, sub};
+    let a = pointers[0].ray?.origin;
+    let b = pointers[1].ray?.origin;
+    let stage = stage?;
+    let local = space.locate(stage, time).ok()?;
+    if !local.location_flags.contains(
+        xr::SpaceLocationFlags::POSITION_VALID | xr::SpaceLocationFlags::ORIENTATION_VALID,
+    ) {
+        return None;
+    }
+    let to_stage = |p: xr::Vector3f| add(local.pose.position, rot(local.pose.orientation, p));
+    let mid = xr::Vector3f {
+        x: (a.x + b.x) / 2.0,
+        y: (a.y + b.y) / 2.0,
+        z: (a.z + b.z) / 2.0,
+    };
+    let monitor = placed
+        .iter()
+        .find(|p| p.id == MonitorId(0))
+        .or(placed.first())
+        .map_or(
+            xr::Vector3f {
+                x: mid.x,
+                y: mid.y,
+                z: mid.z - 1.0,
+            },
+            |p| p.pose.position,
+        );
+    let forward = rot(local.pose.orientation, sub(monitor, mid));
+    Some(crate::passthrough::Zone::from_edge(
+        to_stage(a),
+        to_stage(b),
+        forward,
+    ))
+}
+
 /// Where a keyboard / mouse event of the headset goes.
 fn peripheral_out(
     o: crate::peripherals::Out,
@@ -93,6 +139,10 @@ fn run(app: &AndroidApp) -> Res<()> {
     exts.fb_composition_layer_settings = true;
     // Mixed reality: the room from the cameras behind the monitor.
     exts.fb_passthrough = true;
+    // The desk window: passthrough projected onto our own rectangle.
+    exts.fb_triangle_mesh = entry
+        .enumerate_extensions()
+        .is_ok_and(|e| e.fb_triangle_mesh);
     // Curved monitors: the runtime maps the picture onto a cylinder.
     exts.khr_composition_layer_cylinder = true;
     let instance = entry
@@ -226,25 +276,25 @@ fn run(app: &AndroidApp) -> Res<()> {
     }
 
     // Passthrough runs underneath the monitors; without it (no permission,
-    // old runtime) we just stay in the black void.
-    let passthrough = session
-        .create_passthrough(xr::PassthroughFlagsFB::IS_RUNNING_AT_CREATION)
-        .and_then(|pt| {
-            let layer = session.create_passthrough_layer(
-                &pt,
-                xr::PassthroughFlagsFB::IS_RUNNING_AT_CREATION,
-                xr::PassthroughLayerPurposeFB::RECONSTRUCTION,
-            )?;
-            Ok((pt, layer))
-        })
-        .inspect_err(|e| warn!("passthrough unavailable: {e:?}"))
-        .ok();
+    // old runtime) we stay in our own scenery. Also the desk window.
+    let mut passthrough =
+        crate::passthrough::Passthrough::new(&instance, &session, choice.passthrough)
+            .inspect_err(|e| warn!("passthrough unavailable: {e}"))
+            .ok();
     let mut mixed_reality = choice.passthrough && passthrough.is_some();
-    if let Some((_, layer)) = &passthrough
-        && !mixed_reality
+    // The floor the headset knows: the desk zone is kept relative to it.
+    let stage = session
+        .create_reference_space(xr::ReferenceSpaceType::STAGE, xr::Posef::IDENTITY)
+        .inspect_err(|e| warn!("no STAGE space: {e:?} (no desk window)"))
+        .ok();
+    if let (Some(p), Some(st)) = (passthrough.as_mut(), stage.as_ref())
+        && let Err(e) = p.set_desk(st, choice.desk)
     {
-        let _ = layer.pause();
+        warn!("desk window: {e}");
     }
+    // Marking the desk: when the controllers are read.
+    let mut desk_mark_at: Option<std::time::Instant> = None;
+    let mut desk_failed = false;
     info!("mixed reality {}", if mixed_reality { "on" } else { "off" });
 
     let controls = crate::controls::Controls::new(&instance, &session)?;
@@ -432,6 +482,31 @@ fn run(app: &AndroidApp) -> Res<()> {
             &monitors.values().map(Monitor::panel).collect::<Vec<_>>(),
             &geometry,
         );
+        // Desk marking: the controllers lie along the desk's front edge.
+        if desk_mark_at.is_some_and(|t| std::time::Instant::now() >= t) {
+            desk_mark_at = None;
+            let zone = mark_desk(
+                &input.pointers,
+                &placed,
+                &space,
+                stage.as_ref(),
+                state.predicted_display_time,
+            );
+            desk_failed = zone.is_none();
+            match zone {
+                Some(z) => {
+                    choice.desk = Some(z);
+                    if let (Some(p), Some(st)) = (passthrough.as_mut(), stage.as_ref())
+                        && let Err(e) = p.set_desk(st, Some(z))
+                    {
+                        warn!("desk window: {e}");
+                    }
+                    save_choice(&config_dir, video.as_ref(), &choice);
+                }
+                None => warn!("desk: both controllers must be tracked"),
+            }
+            let _ = controls.buzz(&session);
+        }
         // Per-monitor actions apply to the one you look at.
         let looked_at = head
             .and_then(|h| arc::looked_at(&placed, h.yaw))
@@ -495,6 +570,18 @@ fn run(app: &AndroidApp) -> Res<()> {
             status: &status,
             monitors: monitors.values().map(|m| &m.info).collect(),
             passthrough: passthrough.as_ref().map(|_| mixed_reality),
+            desk: passthrough
+                .as_ref()
+                .filter(|p| p.has_desk_window() && stage.is_some())
+                .map(|_| ctl_panel::DeskView {
+                    marked: choice.desk.is_some(),
+                    countdown: desk_mark_at.map(|t| {
+                        t.saturating_duration_since(std::time::Instant::now())
+                            .as_secs() as u32
+                            + 1
+                    }),
+                    failed: desk_failed,
+                }),
             width: geometry.width_1080p,
             distance: geometry.distance,
             curve: geometry.curve,
@@ -562,6 +649,17 @@ fn run(app: &AndroidApp) -> Res<()> {
                 }
                 Action::SetPassthrough(on) => toggle_passthrough |= on != mixed_reality,
                 Action::Recenter => recenter = true,
+                Action::MarkDesk => {
+                    desk_mark_at = Some(std::time::Instant::now() + Duration::from_secs(3));
+                    desk_failed = false;
+                }
+                Action::ClearDesk => {
+                    choice.desk = None;
+                    if let (Some(p), Some(st)) = (passthrough.as_mut(), stage.as_ref()) {
+                        let _ = p.set_desk(st, None);
+                    }
+                    save_choice(&config_dir, video.as_ref(), &choice);
+                }
                 Action::Discover => pairing.search(),
                 Action::PairWith(found) => pairing.pair(found),
                 Action::SubmitPin(pin) => pairing.submit_pin(pin),
@@ -679,15 +777,10 @@ fn run(app: &AndroidApp) -> Res<()> {
             anchor = Some(h);
         }
 
-        if toggle_passthrough && let Some((_, layer)) = &passthrough {
+        if toggle_passthrough && let Some(p) = passthrough.as_mut() {
             mixed_reality = !mixed_reality;
-            let r = if mixed_reality {
-                layer.resume()
-            } else {
-                layer.pause()
-            };
-            if let Err(e) = r {
-                warn!("passthrough toggle: {e:?}");
+            if let Err(e) = p.set_room(mixed_reality) {
+                warn!("{e}");
             }
             info!("mixed reality {}", if mixed_reality { "on" } else { "off" });
             let _ = controls.buzz(&session);
@@ -792,13 +885,11 @@ fn run(app: &AndroidApp) -> Res<()> {
         let room = passthrough
             .as_ref()
             .filter(|_| mixed_reality && state.should_render)
-            .map(|(_, layer)| xr::sys::CompositionLayerPassthroughFB {
-                ty: xr::sys::CompositionLayerPassthroughFB::TYPE,
-                next: ptr::null(),
-                flags: xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA,
-                space: xr::sys::Space::NULL,
-                layer_handle: layer.as_raw(),
-            });
+            .and_then(|p| p.room_layer());
+        let desk = passthrough
+            .as_ref()
+            .filter(|_| !mixed_reality && state.should_render)
+            .and_then(|p| p.desk_layer());
         let visible: Vec<(&arc::Placed, &Monitor)> = placed
             .iter()
             .filter(|p| state.should_render && live(p.id))
@@ -854,6 +945,11 @@ fn run(app: &AndroidApp) -> Res<()> {
             .collect();
         let mut layers: Vec<&xr::CompositionLayerBase<'_, xr::OpenGlEs>> = Vec::new();
         layers.extend(projection.iter().map(|p| &**p));
+        if let Some(desk) = &desk {
+            // SAFETY: as for `room` below.
+            layers
+                .push(unsafe { &*(desk as *const xr::sys::CompositionLayerPassthroughFB).cast() });
+        }
         if let Some(room) = &room {
             // SAFETY: every composition layer starts with the base header and
             // CompositionLayerBase is repr(transparent) over it — the same
