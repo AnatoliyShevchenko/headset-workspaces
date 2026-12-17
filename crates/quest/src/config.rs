@@ -3,7 +3,7 @@
 //! (`adb push`). Read once at start.
 //!
 //! ```text
-//! server.desktop=192.168.1.134, 100.94.59.39   # a server: HOST[:PORT] routes tried in order
+//! server.desktop=192.168.1.10, 100.64.0.10   # a server: HOST[:PORT] routes tried in order
 //! token.desktop=…                               # (e.g. LAN, then Tailscale); its pairing token
 //! server.laptop=100.73.229.1                    # more servers: pick one on the control panel
 //! token.laptop=…

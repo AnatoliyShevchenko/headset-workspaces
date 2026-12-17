@@ -1360,7 +1360,7 @@ fn contents(
     });
 }
 
-/// "LAN 192.168.1.134" etc. for a server's address `i`.
+/// "LAN 192.168.1.10" etc. for a server's address `i`.
 fn route_label(server: Option<&Server>, i: Option<usize>) -> String {
     let Some(addr) = server.zip(i).and_then(|(s, i)| s.addresses.get(i)) else {
         return "авто".into();

@@ -189,7 +189,7 @@ pub fn host_addresses() -> Vec<String> {
     String::from_utf8_lossy(&out.stdout)
         .lines()
         .filter_map(|l| {
-            // "2: wlan0    inet 192.168.1.134/24 brd … scope global …"
+            // "2: wlan0    inet 192.168.1.10/24 brd … scope global …"
             let mut f = l.split_whitespace();
             let ifname = f.nth(1)?;
             let addr = f.skip_while(|w| *w != "inet").nth(1)?;
