@@ -21,7 +21,7 @@
 
 ## Что нужно
 
-- Arch Linux (или похожий) с **Hyprland 0.57+** (конфиг на Lua: сервер
+- Arch Linux (или похожий) или NixOS с **Hyprland 0.57+** (конфиг на Lua: сервер
   управляет мониторами через `hyprctl eval`).
 - Видеокарта с **VA-API кодированием HEVC**: AMD или Intel (Mesa).
   NVIDIA пока не поддерживается.
@@ -39,6 +39,44 @@ systemctl --user enable --now headset-workspaces
 ```
 
 PKGBUILD собирает ветку `main` с GitHub (не твою локальную копию).
+
+### NixOS
+
+В репозитории есть flake: пакет и модуль NixOS (user-служба для всех
+пользователей + порты в фаерволе). В `/etc/nixos/flake.nix`:
+
+```nix
+{
+  inputs.headset-workspaces = {
+    url = "github:AnatoliyShevchenko/headset-workspaces";
+    # или локальная копия: "git+file:///home/me/headset-workspaces"
+    inputs.nixpkgs.follows = "nixpkgs";
+  };
+
+  outputs = { nixpkgs, headset-workspaces, ... }: {
+    nixosConfigurations.my-host = nixpkgs.lib.nixosSystem {
+      modules = [
+        ./configuration.nix
+        headset-workspaces.nixosModules.default
+        {
+          services.headset-workspaces = {
+            enable = true;
+            openFirewall = true;          # 47800–47801/udp на всех интерфейсах
+            # extraArgs = [ "--bitrate" "30000" ];
+          };
+        }
+      ];
+    };
+  };
+}
+```
+
+`sudo nixos-rebuild switch`, затем (один раз, если сеанс уже был открыт)
+`systemctl --user start headset-workspaces`. Вместо `openFirewall` можно
+открыть порты точечно через `networking.firewall.interfaces.<iface>`.
+`systemctl --user edit` на NixOS не нужен — параметры задаются через
+`extraArgs`. Без NixOS-модуля: `nix profile install .` (unit-файл лежит в
+`share/systemd/user` пакета). Для разработки — `nix develop`.
 
 Служба стартует вместе с сеансом пользователя, сама дожидается Hyprland и
 находит его (даже если ей достались переменные окружения от прошлого
