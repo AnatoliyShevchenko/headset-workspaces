@@ -15,7 +15,9 @@ use headset_workspaces_transport::{
 };
 use tokio::sync::mpsc;
 
-use crate::backend::{CompositorBackend, Mode, Position, WorkspaceId, hyprland::HyprlandBackend};
+use crate::backend::{
+    CompositorBackend, CompositorEvent, Mode, Position, WorkspaceId, hyprland::HyprlandBackend,
+};
 use crate::capture::monotonic_now;
 use crate::pairing;
 use crate::physical::PhysicalOff;
@@ -268,11 +270,13 @@ async fn run_session(
             Ok(())
         }))
     });
+    let mut physical = physical;
     let result = stream(
         &media,
         &mut ctl_tx,
         &mut ctl_rx,
         &mut monitors,
+        physical.as_mut(),
         frames,
         layouts,
     )
@@ -368,11 +372,29 @@ async fn stream(
     ctl_tx: &mut ControlSender,
     ctl_rx: &mut ControlReceiver,
     monitors: &mut Monitors,
+    mut physical: Option<&mut PhysicalOff>,
     frames: Frames,
     mut layouts: mpsc::UnboundedReceiver<Started>,
 ) -> Result<()> {
     let mut frame_ids: HashMap<MonitorId, u32> = HashMap::new();
     let mut stats = SendStats::new();
+    // Hyprland re-reads its config on its own (any save of a config file):
+    // that turns the physical monitors back on and resets the VR monitors'
+    // modes. Watched only while streaming, so the reloads our own teardown
+    // does aren't seen.
+    let (reload_tx, mut reloads) = mpsc::unbounded_channel();
+    let _events = match tokio::task::block_in_place(|| {
+        HyprlandBackend::connect()?.watch_events(move |ev| match ev {
+            CompositorEvent::ConfigReloaded => reload_tx.send(()).is_ok(),
+            _ => true,
+        })
+    }) {
+        Ok(w) => Some(w),
+        Err(e) => {
+            tracing::warn!("not watching Hyprland config reloads: {e:#}");
+            None
+        }
+    };
     // The headset microphone, while the client has it on.
     let mut mic: Option<crate::mic::VirtualMic> = None;
     // Desktop sound to the headset, while the client has it on.
@@ -411,6 +433,20 @@ async fn stream(
                     Ok(true) => ctl_tx.send(&monitors.layout()).await?,
                     Ok(false) => {}
                     Err(e) => tracing::warn!("rearrange monitors: {e:#}"),
+                }
+            }
+            Some(()) = reloads.recv() => {
+                // Let the reload settle (and coalesce a burst of them).
+                tokio::time::sleep(OUTPUT_SETTLE).await;
+                while reloads.try_recv().is_ok() {}
+                tracing::info!("Hyprland config reloaded: putting the monitors back");
+                if let Some(p) = physical.as_deref_mut()
+                    && let Err(e) = tokio::task::block_in_place(|| p.reapply())
+                {
+                    tracing::warn!("physical monitors off again: {e:#}");
+                }
+                if let Err(e) = tokio::task::block_in_place(|| monitors.reapply()) {
+                    tracing::warn!("VR monitors back: {e:#}");
                 }
             }
             r = async { (&mut writer.as_mut().expect("guarded").0).await }, if writer.is_some() => {
@@ -889,6 +925,37 @@ impl Monitors {
                 // VR-1 is required; the others are best effort.
                 Err(e) if m.slot == 0 => return Err(e),
                 Err(e) => tracing::warn!("restoring VR-{}: {e:#}", m.slot + 1),
+            }
+        }
+        Ok(())
+    }
+
+    /// After a config reload: VR monitors whose mode, scale or position it
+    /// reset go back to what the session has (the pipeline restarts capture
+    /// at the right size and reports a new layout). Blocking.
+    fn reapply(&mut self) -> Result<()> {
+        let outputs = self.backend.outputs()?;
+        for (id, slot) in &self.slots {
+            let mode = self.effective(slot.mode);
+            let Some(o) = outputs.iter().find(|o| o.name == *slot.pipeline.output()) else {
+                continue;
+            };
+            let same = o.mode.width == mode.width
+                && o.mode.height == mode.height
+                && o.mode.refresh_mhz.abs_diff(mode.refresh_mhz) < 1000
+                && (o.scale - slot.scale).abs() < 0.01
+                && o.position == slot.position;
+            if !same {
+                tracing::info!(
+                    "VR-{}: {}x{} → back to {}x{}",
+                    id.0 + 1,
+                    o.mode.width,
+                    o.mode.height,
+                    mode.width,
+                    mode.height
+                );
+                slot.pipeline
+                    .request_reconfigure(mode, slot.scale, slot.position);
             }
         }
         Ok(())

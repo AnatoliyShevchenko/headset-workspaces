@@ -400,7 +400,53 @@ fn parse_event(line: &str) -> Option<CompositorEvent> {
                 output: OutputName(it.next()?.into()),
             })
         }
+        "configreloaded" => Some(CompositorEvent::ConfigReloaded),
         _ => None,
+    }
+}
+
+/// Compositor events read on their own thread; stops when dropped.
+pub struct EventWatch {
+    sock: UnixStream,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl HyprlandBackend {
+    /// Calls `on_event` for each event until it returns false, the
+    /// compositor goes away or the watch is dropped.
+    pub fn watch_events(
+        &self,
+        mut on_event: impl FnMut(CompositorEvent) -> bool + Send + 'static,
+    ) -> Result<EventWatch> {
+        let sock =
+            UnixStream::connect(self.dir.join(".socket2.sock")).context("connect .socket2.sock")?;
+        let reader = BufReader::new(sock.try_clone()?);
+        let thread = std::thread::Builder::new()
+            .name("hypr-events".into())
+            .spawn(move || {
+                for line in reader.lines() {
+                    let Ok(line) = line else { break };
+                    if let Some(ev) = parse_event(&line)
+                        && !on_event(ev)
+                    {
+                        break;
+                    }
+                }
+            })?;
+        Ok(EventWatch {
+            sock,
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for EventWatch {
+    fn drop(&mut self) {
+        // Ends the blocked read on the reader's clone of the socket.
+        let _ = self.sock.shutdown(std::net::Shutdown::Both);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
     }
 }
 
@@ -422,6 +468,10 @@ mod tests {
                 workspace: WorkspaceId(4),
                 output: OutputName("HEADLESS-2".into())
             })
+        );
+        assert_eq!(
+            parse_event("configreloaded>>"),
+            Some(CompositorEvent::ConfigReloaded)
         );
         assert_eq!(parse_event("activewindow>>kitty,~"), None);
     }

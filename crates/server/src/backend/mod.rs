@@ -86,6 +86,9 @@ pub enum CompositorEvent {
         workspace: WorkspaceId,
         output: OutputName,
     },
+    /// The compositor re-read its config: it re-applies the user's monitor
+    /// rules, so physical outputs come back and virtual ones lose their mode.
+    ConfigReloaded,
 }
 
 pub trait CompositorBackend {

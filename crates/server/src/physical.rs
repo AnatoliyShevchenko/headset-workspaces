@@ -50,6 +50,27 @@ impl PhysicalOff {
         }
         Ok(this)
     }
+
+    /// A config reload turned physical monitors back on: off again (any
+    /// that came on, not only ours). Blocking.
+    pub fn reapply(&mut self) -> Result<()> {
+        let on: Vec<OutputName> = self
+            .backend
+            .outputs()?
+            .into_iter()
+            .filter(|o| o.enabled && !o.virtual_output)
+            .map(|o| o.name)
+            .collect();
+        for name in on {
+            if !self.disabled.contains(&name) {
+                cleanup::track_disabled(&name);
+                self.disabled.push(name.clone());
+            }
+            self.backend.set_output_enabled(&name, false)?;
+            tracing::info!("{} off again (config reload)", name.0);
+        }
+        Ok(())
+    }
 }
 
 impl Drop for PhysicalOff {
